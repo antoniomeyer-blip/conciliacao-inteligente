@@ -1,0 +1,18 @@
+Adquirente:;DemoPag (FICTÍCIO);
+Número Merchant:;000000000001;
+Data Início:;01/10/2026;
+Data Final:;10/10/2026;
+
+Número Ordem Pagamento;Data Efetiva Pagamento;Valor Pagamento Líquido;Número Banco;Número Agência;Número Conta Corrente;Descrição Status Pagamento;Modo de Captura
+900001;01/10/2026;118,09;999;0001;000000;Pagamento Realizado;NENHUM
+900002;01/10/2026;142,17;999;0001;000000;Pagamento Realizado;NENHUM
+900003;01/10/2026;177,14;999;0001;000000;Pagamento Realizado;NENHUM
+900004;02/10/2026;146,58;999;0001;000000;Pagamento Realizado;NENHUM
+900005;05/10/2026;387,95;999;0001;000000;Pagamento Realizado;NENHUM
+900006;05/10/2026;501,89;999;0001;000000;Pagamento Realizado;NENHUM
+900007;05/10/2026;261,28;999;0001;000000;Pagamento Realizado;NENHUM
+900008;07/10/2026;442,84;999;0001;000000;Pagamento Realizado;NENHUM
+900009;07/10/2026;87,84;999;0001;000000;Pagamento Realizado;NENHUM
+900010;08/10/2026;48,76;999;0001;000000;Pagamento Realizado;NENHUM
+900011;08/10/2026;57,85;999;0001;000000;Pagamento Realizado;NENHUM
+900012;09/10/2026;34,37;999;0001;000000;Pagamento Realizado;NENHUM

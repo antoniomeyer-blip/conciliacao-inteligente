@@ -34,8 +34,13 @@ STATUS_LABELS = {
     "duplicidade": "Duplicidade",
     "estorno_cancelamento": "Estorno/cancelamento",
     "analise_manual": "Necessita análise manual",
+    "sem_movimento_bancario": "Sem movimentação bancária",
 }
-SOURCE_LABELS = {"erp": "ERP", "bank": "Banco", "machine": "Máquina", "acquirer": "Adquirente"}
+SOURCE_LABELS = {"erp": "ERP", "bank": "Banco", "machine": "Máquina", "acquirer": "Adquirente",
+                 "payments": "Pagamentos adquirente"}
+CARD_KINDS = ("cartao", "cartao_debito")
+NO_BANK_KINDS = {"dinheiro": "recebimento em dinheiro/caixa", "troca": "troca de serviços (sem dinheiro)",
+                 "cartao_empresa": "despesa paga no cartão de crédito da empresa (aparece na fatura, não no extrato)"}
 LEVEL_LABELS = {1: "Identificador único", 2: "Valor e data exatos", 3: "Valor com tolerância de data",
                 4: "Valores agrupados", 5: "Valor líquido (taxas)"}
 
@@ -75,6 +80,7 @@ class Txn:
     found: Decimal | None = None
     difference: Decimal | None = None
     excluded: bool = False  # duplicado/pendente: fora do cruzamento
+    canal: str | None = None  # maquininha | link (recebimentos de cartão)
     notes: list = field(default_factory=list)
 
     @property
@@ -139,8 +145,12 @@ class Engine:
         self.div_pct = Decimal(str(settings.get("divergencia_valor_max_percentual", 5)))
         self.fee_tol = int(settings.get("tolerancia_taxa_centavos", 1))
         self.max_group = int(settings.get("max_itens_agrupamento", 40))
+        self.round_tol = int(settings.get("tolerancia_arredondamento_item_centavos", 1))
+        self.fee_pct_tol = Decimal(str(settings.get("tolerancia_taxa_percentual", 0.05)))
+        self.card_div_pct = Decimal(str(settings.get("divergencia_cartao_max_percentual", 50)))
         self.rules = settings.get("regras", {})
         self.matches: list[Match] = []
+        self._mi: dict[str, Match] = {}
         self.txns: dict[str, list[Txn]] = {}
         self.log: list[str] = []
         for source, recs in records.items():
@@ -158,8 +168,16 @@ class Engine:
         if source == "bank":
             self._classify_bank(t)
         elif source == "erp":
-            t.method_kinds = self._erp_method_kinds(r.get("method"))
+            t.method_kinds = {"pix": {"pix", "transferencia"}, "cartao": {"cartao"}}.get(
+                t.kind or "", self._erp_method_kinds(r.get("method")))
+            t.canal = (r.get("extra") or {}).get("canal")
+        elif source == "payments":
+            t.canal = (r.get("extra") or {}).get("canal")
         return t
+
+    def _linked(self, t: Txn, other: str) -> bool:
+        """True se o lançamento já tem vínculo com algum lançamento da origem informada."""
+        return any(u.startswith(other + ":") for mid in t.match_ids for u in self._mi[mid].left + self._mi[mid].right)
 
     def _classify_bank(self, t: Txn) -> None:
         text = norm(f"{t.desc} {t.party}")
@@ -186,10 +204,11 @@ class Engine:
         m = norm(method)
         if not m:
             return None
-        if "boleto" in m or "titulo" in m:
-            return {"boleto"}
+        if "boleto" in m or "titulo" in m or "guia" in m:
+            # boletos de concessionárias, tributos e guias costumam ser debitados como convênio
+            return {"boleto", "convenio", "tarifa", "outros"}
         if any(x in m for x in ("deposito", "transfer", "pix", "ted", "doc")):
-            return {"pix", "transferencia"}
+            return {"pix", "transferencia", "convenio", "tarifa", "emprestimo", "outros"}
         if "cartao" in m or "credito" in m or "debito" in m and "autom" not in m:
             return {"cartao", "cartao_debito"}
         if "autom" in m or "convenio" in m:
@@ -214,6 +233,7 @@ class Engine:
                   status=status, left=[t.uid for t in left], right=[t.uid for t in right],
                   left_total=lt, right_total=rt, justification=justification)
         self.matches.append(m)
+        self._mi[m.id] = m
         for side, other_total in ((left, rt), (right, lt)):
             for t in side:
                 t.match_ids.append(m.id)
@@ -404,6 +424,8 @@ class Engine:
         n = int(t.rec.get("installments") or 1)
         best, best_spec = None, -1
         for rule in self.s.get("taxas", []):
+            if (rule.get("canal") or "*") not in ("*", t.canal or "maquininha"):
+                continue
             if rule.get("modalidade") and rule["modalidade"] != t.modality:
                 continue
             b = (rule.get("bandeira") or "*").lower()
@@ -451,7 +473,7 @@ class Engine:
                 continue
             acq.append(a)
         bank = [b for b in self.txns.get("bank", []) if not b.excluded and b.kind in ("cartao", "cartao_debito")
-                and not b.matched]
+                and not self._linked(b, "acquirer")]
 
         def key_ok(a: Txn, b: Txn) -> bool:
             return (not a.brand or not b.brand or a.brand == b.brand) and \
@@ -464,7 +486,7 @@ class Engine:
                 if a.ids.get("payment_order"):
                     groups[a.ids["payment_order"]].append(a)
             for po, items in groups.items():
-                cands = [b for b in bank if not b.matched and po in b.ids.values()]
+                cands = [b for b in bank if not self._linked(b, "acquirer") and po in b.ids.values()]
                 if len(cands) == 1:
                     b = cands[0]
                     diff = abs(sum(i.cents for i in items) - b.cents)
@@ -473,7 +495,7 @@ class Engine:
                                     items, [b], f"Nível 1: ordem de pagamento {po} da adquirente localizada no extrato.")
 
         def remaining():
-            return [a for a in acq if not a.matched], [b for b in bank if not b.matched]
+            return [a for a in acq if not a.matched], [b for b in bank if not self._linked(b, "acquirer")]
 
         def gkey(t: Txn, d: date | None):
             return (d, t.brand, t.modality)
@@ -488,7 +510,7 @@ class Engine:
                 if len(items) < 2:
                     continue
                 total = sum(i.cents for i in items)
-                cands = [b for b in rb if not b.matched and b.date == d and key_ok(items[0], b)
+                cands = [b for b in rb if not self._linked(b, "acquirer") and b.date == d and key_ok(items[0], b)
                          and self._within_amount(b.cents, total)]
                 if len(cands) == 1:
                     self._new_match(4, "adquirente_banco_grupo_dia_bandeira", 0.97, "conciliado", items, cands,
@@ -548,7 +570,7 @@ class Engine:
                 if fee is None:
                     continue
                 expected = to_cents(a.gross - fee)
-                cands = [b for b in rb if not b.matched and abs(b.cents - expected) <= max(self.tol, self.fee_tol)
+                cands = [b for b in rb if not self._linked(b, "acquirer") and abs(b.cents - expected) <= max(self.tol, self.fee_tol)
                          and self._days(a.settle or a.date, b.date) <= self.tol_days and key_ok(a, b)]
                 if len(cands) == 1:
                     self._new_match(5, "adquirente_banco_liquido_taxa", 0.8, "conciliado", [a], cands,
@@ -571,11 +593,251 @@ class Engine:
                 a.status = "estorno_cancelamento"
                 a.justification = ("Estorno/cancelamento abatido na liquidação: " + a.justification)
         for b in self.txns.get("bank", []):
-            if b.kind in ("cartao", "cartao_debito") and not b.matched and not b.excluded:
+            if b.kind in CARD_KINDS and not self._linked(b, "acquirer") and not self._linked(b, "payments") and not b.excluded:
                 b.unmatched_status = "nao_localizado_sistema"
                 b.unmatched_justification = (f"Crédito de cartão {b.brand or ''} {b.modality or ''} sem liquidação "
                                              f"correspondente no relatório da adquirente (verifique outros "
                                              f"estabelecimentos/terminais ou o período do relatório).")
+
+    # ------------------------------------------------------------------ pagamentos da adquirente x banco
+    def payments_vs_bank(self):
+        """Relatório de pagamentos realizados (uma ordem = um crédito em conta) x créditos do extrato."""
+        pays_all = [p for p in self.txns.get("payments", []) if not p.excluded]
+        if not pays_all:
+            return
+        start, end = self.period or (None, None)
+        pays = []
+        for p in pays_all:
+            st = norm(p.rec.get("status_src") or "")
+            po = p.ids.get("payment_order", "")
+            p.unmatched_status = "nao_localizado_banco"
+            p.unmatched_justification = (f"Ordem de pagamento {po} ({p.canal or 'adquirente'}) de {_brl(p.amount)} "
+                                         f"em {_fmt_date(p.date)} não localizada no extrato.")
+            if any(x in st for x in ("previst", "agendad", "pendente", "futur", "aguardando")) or (end and p.date and p.date > end):
+                p.status, p.excluded = "pendente_liquidacao", True
+                p.justification = f"Ordem de pagamento {po} prevista para {_fmt_date(p.date)}, ainda não creditada."
+                p.unmatched_status, p.unmatched_justification = p.status, p.justification
+                continue
+            if start and p.date and p.date < start - timedelta(days=self.tol_days):
+                p.status, p.excluded = "nao_localizado_banco", True
+                p.justification = f"Ordem de pagamento de {_fmt_date(p.date)}, anterior ao período do extrato."
+                p.unmatched_status, p.unmatched_justification = p.status, p.justification
+                continue
+            pays.append(p)
+
+        def pool(card_only=True):
+            return [b for b in self.txns.get("bank", []) if not b.excluded and b.amount > 0
+                    and not self._linked(b, "payments") and (b.kind in CARD_KINDS or not card_only)]
+
+        def link(p, b, level, rule, conf, st, why):
+            self._new_match(level, rule, conf, st, [p], [b], why)
+            b.canal = p.canal
+            b.notes.append(f"Ordem de pagamento {p.ids.get('payment_order', '-')} "
+                           f"({'link de pagamento' if p.canal == 'link' else 'maquininha'}).")
+
+        if self.rules.get("nivel1_identificador", True):
+            for p in pays:
+                po = p.ids.get("payment_order")
+                cands = [b for b in pool() if po and po in b.ids.values()] if not p.matched else []
+                if len(cands) == 1:
+                    st = "conciliado" if self._within_amount(p.cents, cands[0].cents) else "divergencia_valor"
+                    link(p, cands[0], 1, "pagamento_adquirente_banco_ordem", 1.0, st,
+                         f"Nível 1: ordem de pagamento {po} identificada no documento do crédito bancário.")
+        for level, days, card_only in ((2, 0, True), (2, 0, False), (3, self.tol_days, True)):
+            if not self.rules.get("nivel2_valor_data" if level == 2 else "nivel3_tolerancia_data", True):
+                continue
+            while True:
+                pairs, _ = self._unique_pairs([p for p in pays if not p.matched], pool(card_only),
+                                              lambda p, b, dd=days: self._within_amount(p.cents, b.cents)
+                                              and self._days(p.date, b.date) <= dd)
+                if not pairs:
+                    break
+                for p, b, _ in pairs:
+                    same = p.date == b.date
+                    link(p, b, level, "pagamento_adquirente_banco_valor_data", 0.97 if same else 0.85,
+                         "conciliado" if same else "divergencia_data",
+                         f"Nível {level}: ordem de pagamento {p.ids.get('payment_order', '-')} de {_brl(p.amount)} "
+                         f"({_fmt_date(p.date)}) creditada no extrato em {_fmt_date(b.date)}.")
+
+    # ------------------------------------------------------------------ receitas de cartão (ERP) x banco
+    def _rate_for(self, canal: str | None, brand: str | None, modality: str | None) -> Decimal | None:
+        best, spec = None, -1
+        for rule in self.s.get("taxas", []):
+            rc = (rule.get("canal") or "*").lower()
+            if rc not in ("*", (canal or "maquininha")):
+                continue
+            if rule.get("modalidade") and modality and rule["modalidade"] != modality:
+                continue
+            b = (rule.get("bandeira") or "*").lower()
+            if b not in ("*", "", brand or ""):
+                continue
+            sp = (2 if rc != "*" else 0) + (1 if b not in ("*", "") else 0)
+            if sp > spec:
+                best, spec = rule, sp
+        return Decimal(str(best["taxa"])) if best else None
+
+    def erp_cards_vs_bank(self):
+        """Recebimentos de cartão lançados no ERP (por data de pagamento, bandeira, modalidade e canal) x créditos
+        da adquirente no extrato. O ERP pode registrar o líquido (maquininha) ou o bruto (link de pagamento)."""
+        cards_all = [e for e in self.txns.get("erp", []) if e.kind == "cartao" and not e.excluded]
+        if not cards_all:
+            return
+        start, end = self.period or (None, None)
+        cards = []
+        for e in cards_all:
+            e.unmatched_status = "nao_localizado_banco"
+            e.unmatched_justification = (f"Recebimento de cartão {e.brand or ''} {e.modality or ''} "
+                                         f"({'link' if e.canal == 'link' else 'maquininha'}) previsto para "
+                                         f"{_fmt_date(e.date)} sem crédito correspondente no extrato.")
+            if e.rec.get("extra", {}).get("pago") is False or (end and e.date and e.date > end):
+                e.status, e.excluded = "pendente_liquidacao", True
+                e.justification = (f"Parcela de cartão a receber em {_fmt_date(e.date)}"
+                                   + (f", após o fim do extrato ({_fmt_date(end)})." if end and e.date and e.date > end else "."))
+                e.unmatched_status, e.unmatched_justification = e.status, e.justification
+                continue
+            if start and e.date and e.date < start - timedelta(days=self.tol_days):
+                e.status, e.excluded = "nao_localizado_banco", True
+                e.justification = f"Recebimento em {_fmt_date(e.date)}, anterior ao período do extrato."
+                e.unmatched_status, e.unmatched_justification = e.status, e.justification
+                continue
+            cards.append(e)
+
+        def bank_pool():
+            return [b for b in self.txns.get("bank", []) if b.kind in CARD_KINDS and not b.excluded
+                    and not self._linked(b, "erp")]
+
+        def compat(e: Txn, b: Txn) -> bool:
+            return ((not e.brand or not b.brand or e.brand == b.brand)
+                    and (not e.modality or not b.modality or e.modality == b.modality)
+                    and (not b.canal or not e.canal or b.canal == e.canal))
+
+        def groups(day_shift=False):
+            g = defaultdict(list)
+            for e in cards:
+                if not e.matched:
+                    g[(e.date, e.brand, e.modality, e.canal)].append(e)
+            return sorted(g.items(), key=lambda x: (str(x[0][0]), str(x[0][1]), str(x[0][2]), str(x[0][3])))
+
+        def label(k):
+            return f"{k[1] or ''} {k[2] or ''} ({'link de pagamento' if k[3] == 'link' else 'maquininha'})".strip()
+
+        def tol_for(n):
+            return max(self.tol, n * self.round_tol)
+
+        # Nível 2/4: soma das receitas do grupo = um crédito do mesmo dia, bandeira, modalidade e canal
+        for (d, br, mo, ca), items in groups():
+            total = sum(i.cents for i in items)
+            cands = [b for b in bank_pool() if b.date == d and compat(items[0], b)
+                     and abs(b.cents - total) <= tol_for(len(items))]
+            if len(cands) == 1:
+                b = cands[0]
+                diff = b.cents - total
+                why = (f"Nível {2 if len(items) == 1 else 4}: {len(items)} recebimento(s) de cartão "
+                       f"{label((d, br, mo, ca))} com pagamento em {_fmt_date(d)} somam {_brl(Decimal(total) / 100)}; "
+                       f"crédito no extrato de {_brl(b.amount)}.")
+                if diff:
+                    why += f" Diferença de {_brl(Decimal(diff) / 100)} por arredondamento do líquido no sistema."
+                self._new_match(2 if len(items) == 1 else 4, "erp_cartao_banco_grupo", 0.95 if not diff else 0.9,
+                                "conciliado", items, [b], why)
+
+        # Nível 5: o sistema registra o valor bruto (ex.: link de pagamento) e o banco credita o líquido
+        def fee_ok(gross_cents: int, b: Txn, rate: Decimal):
+            if b.cents >= gross_cents or gross_cents <= 0:
+                return None
+            implied = Decimal(gross_cents - b.cents) / Decimal(gross_cents) * 100
+            return implied if abs(implied - rate) <= self.fee_pct_tol else None
+
+        if self.rules.get("nivel5_liquido", True):
+            # item a item (cada venda por link gera um crédito próprio), na data ou dentro da tolerância de dias
+            for days in (0, self.tol_days):
+                while True:
+                    items = [e for e in cards if not e.matched and self._rate_for(e.canal, e.brand, e.modality) is not None
+                             and e.canal == "link"]
+                    pairs, _ = self._unique_pairs(
+                        items, bank_pool(),
+                        lambda e, b, dd=days: compat(e, b) and self._days(e.date, b.date) <= dd
+                        and fee_ok(e.cents, b, self._rate_for(e.canal, e.brand, e.modality)) is not None)
+                    if not pairs:
+                        break
+                    for e, b, _ in pairs:
+                        rate = self._rate_for(e.canal, e.brand, e.modality)
+                        implied = fee_ok(e.cents, b, rate)
+                        same = e.date == b.date
+                        self._new_match(5, "erp_cartao_banco_liquido_taxa", 0.85 if same else 0.75,
+                                        "conciliado" if same else "divergencia_data", [e], [b],
+                                        f"Nível 5: valor bruto no sistema {_brl(e.amount)} ({label((e.date, e.brand, e.modality, e.canal))}) "
+                                        f"menos taxa de {implied:.2f}% (esperada {rate}%) = crédito de {_brl(b.amount)} "
+                                        f"em {_fmt_date(b.date)}" + ("." if same else f" (sistema: {_fmt_date(e.date)})."))
+            for (d, br, mo, ca), items in groups():
+                total = sum(i.cents for i in items)
+                rate = self._rate_for(ca, br, mo)
+                if rate is None:
+                    continue
+                found = []
+                for b in bank_pool():
+                    if b.date != d or not compat(items[0], b) or b.cents >= total:
+                        continue
+                    implied = Decimal(total - b.cents) / Decimal(total) * 100
+                    if abs(implied - rate) <= self.fee_pct_tol:
+                        found.append((b, implied))
+                if len(found) == 1:
+                    b, implied = found[0]
+                    self._new_match(5, "erp_cartao_banco_liquido_taxa", 0.85, "conciliado", items, [b],
+                                    f"Nível 5: valor bruto no sistema {_brl(Decimal(total) / 100)} ({label((d, br, mo, ca))}) "
+                                    f"menos taxa de {implied:.2f}% (esperada {rate}%) = crédito de {_brl(b.amount)} "
+                                    f"em {_fmt_date(b.date)}.")
+
+        # Nível 4: grupo dividido em mais de um crédito (subconjunto único) ou vários créditos para o grupo
+        if self.rules.get("nivel4_agrupado", True):
+            for (d, br, mo, ca), items in groups():
+                credits = [b for b in bank_pool() if b.date == d and compat(items[0], b)]
+                if len(credits) >= 2 and abs(sum(c.cents for c in credits) - sum(i.cents for i in items)) <= tol_for(len(items)):
+                    self._new_match(4, "erp_cartao_banco_n_m", 0.85, "conciliado", items, credits,
+                                    f"Nível 4: {len(items)} recebimentos {label((d, br, mo, ca))} somam o total dos "
+                                    f"{len(credits)} créditos do dia {_fmt_date(d)}.")
+                    continue
+                saved = self.tol
+                for b in sorted(credits, key=lambda x: -x.cents):
+                    pool = [i for i in items if not i.matched]
+                    if len(pool) < 2:
+                        break
+                    self.tol = min(5, len(pool)) * self.round_tol
+                    res = self._unique_subset(pool, b.cents)
+                    self.tol = saved
+                    if isinstance(res, list):
+                        self._new_match(4, "erp_cartao_banco_subconjunto", 0.8, "conciliado", res, [b],
+                                        f"Nível 4: crédito de {_brl(b.amount)} em {_fmt_date(d)} corresponde a uma "
+                                        f"combinação única de {len(res)} recebimentos {label((d, br, mo, ca))}.")
+                self.tol = saved
+
+        # Nível 3: mesmo valor do grupo, com data diferente (dentro da tolerância)
+        if self.rules.get("nivel3_tolerancia_data", True):
+            for (d, br, mo, ca), items in groups():
+                total = sum(i.cents for i in items)
+                cands = [b for b in bank_pool() if b.date != d and self._days(b.date, d) <= self.tol_days
+                         and compat(items[0], b) and abs(b.cents - total) <= tol_for(len(items))]
+                if len(cands) == 1:
+                    b = cands[0]
+                    self._new_match(3, "erp_cartao_banco_data", 0.8, "divergencia_data", items, [b],
+                                    f"Nível 3: recebimentos {label((d, br, mo, ca))} lançados para {_fmt_date(d)} somam "
+                                    f"{_brl(Decimal(total) / 100)}; crédito de mesmo valor em {_fmt_date(b.date)}.")
+
+        # Sugestão: mesmo dia, bandeira, modalidade e canal, porém valor diferente
+        if self.rules.get("sugerir_divergencia_valor", True):
+            for (d, br, mo, ca), items in groups():
+                total = sum(i.cents for i in items)
+                cands = [b for b in bank_pool() if b.date == d and compat(items[0], b)]
+                if len(cands) != 1:
+                    continue
+                b = cands[0]
+                if abs(b.cents - total) <= abs(total) * self.card_div_pct / 100:
+                    self._new_match(2 if len(items) == 1 else 4, "erp_cartao_banco_divergencia", 0.6,
+                                    "divergencia_valor", items, [b],
+                                    f"Sugestão: único crédito {label((d, br, mo, ca))} do dia {_fmt_date(d)} "
+                                    f"({_brl(b.amount)}) difere do total lançado no sistema "
+                                    f"({_brl(Decimal(total) / 100)}); diferença {_brl(Decimal(b.cents - total) / 100)}. "
+                                    f"Verifique estornos/cancelamentos, vendas lançadas em outra data, bandeira ou "
+                                    f"modalidade, ou taxa não descontada.")
 
     # ------------------------------------------------------------------ ERP x banco
     def erp_vs_bank(self):
@@ -585,10 +847,17 @@ class Engine:
         start, end = self.period or (None, None)
         erp = []
         for e in erp_all:
+            if e.kind == "cartao":
+                continue  # recebimentos de cartão: tratados em erp_cards_vs_bank
             e.unmatched_status = "nao_localizado_banco"
             e.unmatched_justification = f"Lançamento de {_brl(e.amount)} em {_fmt_date(e.date)} não localizado no extrato."
             if e.method_kinds == set():
                 e.unmatched_justification += " Forma de pagamento em dinheiro não transita pelo banco."
+            if e.kind in NO_BANK_KINDS and not e.excluded:
+                e.status, e.excluded = "sem_movimento_bancario", True
+                e.justification = f"Sem movimentação bancária esperada: {NO_BANK_KINDS[e.kind]}."
+                e.unmatched_status, e.unmatched_justification = e.status, e.justification
+                continue
             if e.rec.get("extra", {}).get("pago") is False:
                 e.status, e.excluded = "pendente_liquidacao", True
                 e.justification = "Título em aberto no sistema (sem data de pagamento)."
@@ -605,7 +874,8 @@ class Engine:
             erp.append(e)
 
         def bank_pool():
-            return [b for b in self.txns.get("bank", []) if not b.matched and not b.excluded]
+            return [b for b in self.txns.get("bank", []) if not self._linked(b, "erp") and not b.excluded
+                    and not (b.kind in CARD_KINDS and b.matched)]
 
         def compatible(e: Txn, b: Txn, strict=True) -> bool:
             if (e.amount > 0) != (b.amount > 0):
@@ -624,7 +894,7 @@ class Engine:
                 doc = e.ids.get("doc")
                 if not doc or len(doc) < 4:
                     continue
-                cands = [b for b in rb if not b.matched and doc in b.ids.values() and compatible(e, b, False)]
+                cands = [b for b in rb if not self._linked(b, "erp") and doc in b.ids.values() and compatible(e, b, False)]
                 if len(cands) == 1:
                     b = cands[0]
                     st = "conciliado" if self._within_amount(e.cents, b.cents) else "divergencia_valor"
@@ -679,7 +949,7 @@ class Engine:
                                         f"{len(res)} lançamentos do sistema na mesma data.")
             ra, rb = rem()
             for e in ra:
-                pool = [b for b in rb if not b.matched and b.date == e.date and compatible(e, b)]
+                pool = [b for b in rb if not self._linked(b, "erp") and b.date == e.date and compatible(e, b)]
                 if len(pool) >= 2:
                     sign = 1 if e.cents > 0 else -1
                     mirror = [Txn(**{**b.__dict__, "cents": sign * b.cents}) for b in pool]
@@ -701,7 +971,7 @@ class Engine:
                 for rate in rates:
                     expected = to_cents(e.amount - q2(e.amount * rate / 100))
                     for b in rb:
-                        if not b.matched and b.kind == "cartao" and abs(b.cents - expected) <= max(self.tol, self.fee_tol) \
+                        if not self._linked(b, "erp") and b.kind == "cartao" and abs(b.cents - expected) <= max(self.tol, self.fee_tol) \
                                 and self._days(e.date, b.date) <= self.tol_days + 30:
                             found.append((b, rate))
                 if len({b.uid for b, _ in found}) == 1:
@@ -750,7 +1020,7 @@ class Engine:
                     elif source == "erp":
                         t.unmatched_status = "nao_localizado_banco"
                         t.unmatched_justification = "Lançamento do sistema não localizado no extrato."
-                    elif source == "acquirer":
+                    elif source in ("acquirer", "payments"):
                         t.unmatched_status = "nao_localizado_banco"
                         t.unmatched_justification = "Liquidação não localizada no extrato."
                     else:
@@ -758,6 +1028,20 @@ class Engine:
                         t.unmatched_justification = "Venda sem liquidação identificada."
                 if t.status is None:
                     t.status, t.justification = t.unmatched_status, t.unmatched_justification
+        # Crédito de cartão confirmado pela adquirente, mas sem a receita correspondente no ERP
+        erp_has_cards = any(e.kind == "cartao" for e in self.txns.get("erp", []))
+        for b in self.txns.get("bank", []):
+            if erp_has_cards and b.kind in CARD_KINDS and b.amount > 0 and not b.excluded \
+                    and not self._linked(b, "erp"):
+                b.unmatched_status = b.status = "nao_localizado_sistema"
+                origem = ("confirmado pela ordem de pagamento da adquirente" if self._linked(b, "payments") else
+                          "confirmado pelo relatório da adquirente" if self._linked(b, "acquirer") else
+                          "sem confirmação da adquirente")
+                b.unmatched_justification = b.justification = (
+                    f"Crédito de cartão {b.brand or ''} {b.modality or ''} de {_brl(b.amount)} em {_fmt_date(b.date)} "
+                    f"({origem}), sem receita de cartão correspondente no sistema para o dia/bandeira/modalidade.")
+        for source, txns in self.txns.items():
+            for t in txns:
                 if t.notes:
                     extra = " ".join(n for n in t.notes if n not in t.justification)
                     if extra:
@@ -766,14 +1050,16 @@ class Engine:
     def run(self) -> dict:
         self.mark_duplicates()
         self.machine_vs_acquirer()
+        self.payments_vs_bank()
         self.acquirer_vs_bank()
+        self.erp_cards_vs_bank()
         self.erp_vs_bank()
         self.finalize()
         return self.result()
 
     def result(self) -> dict:
         txns = []
-        for source in ("erp", "bank", "machine", "acquirer"):
+        for source in ("erp", "bank", "machine", "acquirer", "payments"):
             for t in self.txns.get(source, []):
                 ident = next((f"{k.upper()} {v}" for k, v in t.ids.items()
                               if k in ("nsu", "fitid", "doc", "auth", "sale_id", "checknum")), "")

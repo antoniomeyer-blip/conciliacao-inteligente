@@ -9,10 +9,12 @@ import { api } from "@/lib/api";
 import { brl, dateBR, dateTimeBR, pct } from "@/lib/format";
 
 const DEMO = [
-  { file: "1_sistema_erp_DEMO.csv", label: "Arquivo 1 · Sistema financeiro/ERP (CSV, Windows-1252)" },
-  { file: "2_extrato_bancario_DEMO.ofx", label: "Arquivo 2 · Extrato bancário (OFX SGML 1.02)" },
-  { file: "3_maquina_cartao_DEMO.csv", label: "Arquivo 3 · Máquina de cartão (CSV)" },
-  { file: "4_adquirente_DEMO.csv", label: "Arquivo 4 · Adquirente/liquidação (CSV)" },
+  { file: "1_receitas_DEMO.csv", label: "Receitas · área “Receitas” (CSV, Windows-1252)" },
+  { file: "2_despesas_DEMO.csv", label: "Despesas · área “Despesas” (CSV, Windows-1252)" },
+  { file: "2_extrato_bancario_DEMO.ofx", label: "Extrato bancário · área “Extrato” (OFX SGML 1.02)" },
+  { file: "4_pagamentos_realizados_maquininha_DEMO.csv", label: "Pagamentos realizados · área “Maquininha / adquirente”" },
+  { file: "4_adquirente_DEMO.csv", label: "Vendas recebidas detalhadas · área “Maquininha / adquirente” (opcional)" },
+  { file: "3_maquina_cartao_DEMO.csv", label: "Vendas da máquina · área opcional" },
 ];
 
 export default function Relatorios() {
@@ -38,7 +40,7 @@ export default function Relatorios() {
       )}
       <Card title="Arquivos de demonstração" className="scroll-mt-6">
         <div id="demo" />
-        <p className="mb-4 text-sm text-ink-700">Dados <b>fictícios</b>, gerados para testar o fluxo completo (inclui divergência de valor, de data, taxa divergente, estorno, duplicidade, pendências e itens não localizados). Baixe os quatro e carregue-os em <b>Nova conciliação</b>.</p>
+        <p className="mb-4 text-sm text-ink-700">Dados <b>fictícios</b>, gerados para testar o fluxo completo (inclui divergência de valor, de data, taxa divergente, estorno, duplicidade, pendências e itens não localizados). Baixe e carregue-os em <b>Nova conciliação</b>, cada um na área indicada.</p>
         <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           {DEMO.map((d) => (
             <li key={d.file}><a href={`/demo/${d.file}`} download className="flex items-center gap-3 rounded-lg border border-slate-200 px-3 py-2.5 text-sm hover:border-brand-400">

@@ -3,10 +3,13 @@ import copy
 
 DEFAULT_SETTINGS = {
     "tolerancia_valor_centavos": 0,
-    "tolerancia_dias": 3,
+    "tolerancia_dias": 5,
     "divergencia_valor_max_percentual": 5.0,
     "tolerancia_taxa_centavos": 1,
     "max_itens_agrupamento": 40,
+    "tolerancia_arredondamento_item_centavos": 1,
+    "tolerancia_taxa_percentual": 0.05,
+    "divergencia_cartao_max_percentual": 50.0,
     "regras": {
         "nivel1_identificador": True,
         "nivel2_valor_data": True,
@@ -22,6 +25,8 @@ DEFAULT_SETTINGS = {
         {"operadora": "SIPAG", "bandeira": "*", "modalidade": "credito", "parcelas_min": 2, "parcelas_max": 12, "taxa": 2.29},
         {"operadora": "SIPAG", "bandeira": "elo", "modalidade": "credito", "parcelas_min": 1, "parcelas_max": 1, "taxa": 2.29},
         {"operadora": "SIPAG", "bandeira": "elo", "modalidade": "credito", "parcelas_min": 2, "parcelas_max": 12, "taxa": 3.19},
+        # Link de pagamento: o ERP lança o valor bruto e o banco recebe o líquido (taxa observada em nov/2026)
+        {"operadora": "SIPAG Link", "canal": "link", "bandeira": "*", "modalidade": "credito", "parcelas_min": 1, "parcelas_max": 12, "taxa": 1.46},
     ],
     "bandeiras": [
         {"nome": "Mastercard", "chave": "mastercard", "padroes": ["mastercard", "maestro", "master"]},
@@ -46,4 +51,7 @@ def merged_settings(stored: dict | None) -> dict:
             out[k].update(v)
         else:
             out[k] = v
+    # Configurações salvas antes da regra de link de pagamento: acrescenta a taxa padrão do canal
+    if not any((t.get("canal") or "*") == "link" for t in out.get("taxas", [])):
+        out["taxas"] = out["taxas"] + [copy.deepcopy(t) for t in DEFAULT_SETTINGS["taxas"] if t.get("canal") == "link"]
     return out

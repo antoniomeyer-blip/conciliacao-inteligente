@@ -8,7 +8,7 @@ import { HistoryLine } from "@/components/Charts";
 import Summary from "@/components/Summary";
 import { Alert, Button, Card, Empty, Spinner } from "@/components/ui";
 import { api } from "@/lib/api";
-import { SOURCES, dateBR, dateTimeBR } from "@/lib/format";
+import { SLOTS, SOURCES, dateBR, dateTimeBR } from "@/lib/format";
 
 export default function Dashboard() {
   const [data, setData] = useState<any>(null);
@@ -40,7 +40,7 @@ export default function Dashboard() {
           <Link href="/nova"><Button><Upload className="h-4 w-4" /> Nova conciliação</Button></Link>
         </>} />
       <div className="mb-4 flex flex-wrap gap-2 text-xs text-ink-500">
-        {r.files.map((f: any) => <span key={f.source} className="rounded-md bg-white px-2 py-1 ring-1 ring-slate-200">{SOURCES[f.source]?.label}: {f.filename}</span>)}
+        {r.files.map((f: any) => <span key={f.sha256} className="rounded-md bg-white px-2 py-1 ring-1 ring-slate-200">{SLOTS[f.source] || SOURCES[f.source]?.label}: {f.filename}</span>)}
       </div>
       <Summary totals={r.totals} />
       {data.history.length > 1 && <Card title="Evolução do percentual de conciliação" className="mt-6"><HistoryLine data={data.history} /></Card>}

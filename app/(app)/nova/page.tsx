@@ -1,72 +1,98 @@
 "use client";
 
-import { AlertCircle, CheckCircle2, Columns3, Eye, FileUp, Loader2, PlayCircle, RefreshCw, Trash2, Wand2 } from "lucide-react";
+import { AlertCircle, CheckCircle2, ChevronDown, Columns3, Eye, FileUp, Loader2, PlayCircle, Plus, RefreshCw, Trash2, Wand2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { DragEvent, useRef, useState } from "react";
 import { PageHeader } from "@/components/AppShell";
 import { Alert, Badge, Button, Field, Modal, inputCls } from "@/components/ui";
 import { ApiError, api } from "@/lib/api";
-import { SOURCES, brl, bytes, cx, dateBR, dateTimeBR } from "@/lib/format";
+import { brl, bytes, cx, dateBR, dateTimeBR } from "@/lib/format";
 
-type Slot = { file?: File; state: "idle" | "uploading" | "ok" | "mapping" | "error"; result?: any; error?: string };
-const ORDER = ["erp", "bank", "machine", "acquirer"] as const;
-const HINTS: Record<string, string> = {
-  erp: "Lançamentos financeiros (contas pagas/recebidas). CSV, XLSX, XLS, TXT ou PDF.",
-  bank: "Extrato da conta corrente. OFX (recomendado), XLSX, CSV ou PDF.",
-  machine: "Vendas da maquininha (NSU, autorização, bandeira, valor). Opcional.",
-  acquirer: "Relatório de vendas recebidas/liquidações da adquirente (bruto, taxa, líquido).",
-};
+type Entry = { key: string; file: File; canal?: string; state: "uploading" | "ok" | "mapping" | "error"; result?: any; error?: string };
+type SlotDef = { key: string; title: string; hint: string; examples: string; multi?: boolean; optional?: boolean; required?: boolean };
+
+const SLOTS: SlotDef[] = [
+  { key: "erp_receitas", title: "Receitas", hint: "Contas recebidas do sistema financeiro (pagas ou pagas e a receber).",
+    examples: "Ex.: “receita paga 112026.csv” ou “Receitas pagas e a receber.csv/.pdf”" },
+  { key: "erp_despesas", title: "Despesas", hint: "Contas pagas do sistema financeiro.",
+    examples: "Ex.: “despesas 112026.csv” ou o PDF de lançamentos financeiros" },
+  { key: "bank", title: "Extrato bancário", hint: "Extrato da conta corrente do mesmo período.", required: true,
+    examples: "OFX (recomendado), XLSX ou PDF do Internet Banking" },
+  { key: "acquirer", title: "Maquininha / adquirente", multi: true,
+    hint: "Relatórios da SIPAG (ou outra adquirente). Pode enviar mais de um: maquininha e link de pagamento.",
+    examples: "“Pagamentos realizados” (maquininha e link) e/ou “Vendas recebidas detalhadas”" },
+];
+const OPTIONAL: SlotDef = { key: "machine", title: "Vendas da máquina (opcional)", optional: true,
+  hint: "Relatório de todas as vendas passadas na maquininha, inclusive as ainda não pagas.", examples: "CSV/XLSX com NSU, autorização, bandeira e valor" };
 const ACCEPT = ".xlsx,.xls,.xlsm,.csv,.ofx,.qfx,.txt,.pdf";
-const STAGES = ["Lendo registros validados", "Verificando duplicidades", "Nível 1 · identificadores únicos",
-  "Níveis 2 e 3 · valor e data", "Nível 4 · liquidações agrupadas", "Nível 5 · valor líquido e taxas", "Calculando totais e gravando histórico"];
+const STAGES = ["Lendo receitas, despesas, extrato e adquirente", "Verificando duplicidades", "Ordens de pagamento × extrato",
+  "Recebimentos de cartão × créditos da adquirente", "Receitas e despesas × extrato (níveis 1 a 3)",
+  "Agrupamentos e valor líquido (níveis 4 e 5)", "Calculando totais e gravando histórico"];
+const KIND_LABELS: Record<string, string> = {
+  cartao: "cartão", pix: "PIX", dinheiro: "dinheiro/caixa", troca: "troca de serviços", cartao_empresa: "cartão da empresa", outros: "boleto/depósito/outros",
+};
+let seq = 0;
 
 export default function NovaConciliacao() {
   const router = useRouter();
-  const [slots, setSlots] = useState<Record<string, Slot>>(Object.fromEntries(ORDER.map((k) => [k, { state: "idle" }])));
-  const [mapFor, setMapFor] = useState<string | null>(null);
-  const [previewFor, setPreviewFor] = useState<string | null>(null);
+  const [slots, setSlots] = useState<Record<string, Entry[]>>({});
+  const [mapFor, setMapFor] = useState<{ slot: string; key: string } | null>(null);
+  const [previewFor, setPreviewFor] = useState<any>(null);
+  const [showOptional, setShowOptional] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [stage, setStage] = useState(0);
   const [error, setError] = useState("");
   const [dup, setDup] = useState<any>(null);
 
-  const update = (k: string, s: Partial<Slot>) => setSlots((p) => ({ ...p, [k]: { ...p[k], ...s } }));
+  const patch = (slot: string, key: string, p: Partial<Entry>) =>
+    setSlots((s) => ({ ...s, [slot]: (s[slot] || []).map((e) => (e.key === key ? { ...e, ...p } : e)) }));
 
-  async function upload(source: string, file: File, extra?: { mapping?: any; header_row?: number; save?: boolean; name?: string }) {
-    const prev = slots[source]?.result?.staged_id;
-    update(source, { file, state: "uploading", error: undefined });
+  async function upload(slot: string, entry: Entry, extra?: { mapping?: any; header_row?: number; save?: boolean; name?: string }) {
+    patch(slot, entry.key, { state: "uploading", error: undefined });
     const fd = new FormData();
-    fd.append("source", source);
-    fd.append("file", file);
+    fd.append("source", slot);
+    fd.append("file", entry.file);
+    if (entry.canal) fd.append("canal", entry.canal);
     if (extra?.mapping) fd.append("mapping", JSON.stringify(extra.mapping));
     if (extra?.header_row !== undefined) fd.append("header_row", String(extra.header_row));
     if (extra?.save) { fd.append("save_template", "true"); fd.append("template_name", extra.name || ""); }
-    if (prev) fd.append("replace_staged_id", String(prev));
+    if (entry.result?.staged_id) fd.append("replace_staged_id", String(entry.result.staged_id));
     try {
       const res = await api("/api/files/parse", { method: "POST", body: fd });
-      update(source, { state: res.needs_mapping ? "mapping" : "ok", result: res });
-      if (res.needs_mapping) setMapFor(source);
+      patch(slot, entry.key, { state: res.needs_mapping ? "mapping" : "ok", result: res, canal: res.meta?.canal || entry.canal });
+      if (res.needs_mapping) setMapFor({ slot, key: entry.key });
     } catch (e: any) {
-      update(source, { state: "error", error: e.message, result: undefined });
+      patch(slot, entry.key, { state: "error", error: e.message, result: undefined });
     }
   }
 
-  function remove(source: string) {
-    const id = slots[source]?.result?.staged_id;
-    if (id) api(`/api/files/staged/${id}`, { method: "DELETE" }).catch(() => {});
-    update(source, { file: undefined, state: "idle", result: undefined, error: undefined });
+  function addFiles(slot: SlotDef, files: File[]) {
+    const current = slots[slot.key] || [];
+    if (!slot.multi) current.forEach((e) => remove(slot.key, e, true));
+    const entries: Entry[] = (slot.multi ? files : files.slice(0, 1)).map((f) => ({ key: `f${++seq}`, file: f, state: "uploading" }));
+    setSlots((s) => ({ ...s, [slot.key]: slot.multi ? [...(s[slot.key] || []), ...entries] : entries }));
+    entries.forEach((e) => upload(slot.key, e));
   }
 
-  const ready = ORDER.filter((k) => slots[k].state === "ok");
-  const canProcess = slots.bank.state === "ok" && ready.length >= 2 && !ORDER.some((k) => slots[k].state === "uploading");
-  const step = processing ? 4 : canProcess ? 3 : ready.length ? 2 : 1;
+  function remove(slot: string, entry: Entry, silent = false) {
+    if (entry.result?.staged_id) api(`/api/files/staged/${entry.result.staged_id}`, { method: "DELETE" }).catch(() => {});
+    if (!silent) setSlots((s) => ({ ...s, [slot]: (s[slot] || []).filter((e) => e.key !== entry.key) }));
+  }
+
+  const all = Object.entries(slots).flatMap(([slot, es]) => es.map((e) => ({ slot, e })));
+  const ok = all.filter((x) => x.e.state === "ok");
+  const bankOk = (slots.bank || []).some((e) => e.state === "ok");
+  const busy = all.some((x) => x.e.state === "uploading");
+  const canProcess = bankOk && ok.length >= 2 && !busy;
+  const step = processing ? 4 : canProcess ? 3 : ok.length ? 2 : 1;
 
   async function process(force = false) {
     setError(""); setDup(null); setProcessing(true); setStage(0);
-    const timer = setInterval(() => setStage((s) => Math.min(s + 1, STAGES.length - 1)), 450);
+    const timer = setInterval(() => setStage((s) => Math.min(s + 1, STAGES.length - 1)), 500);
     try {
-      const files = Object.fromEntries(ready.map((k) => [k, slots[k].result.staged_id]));
+      const files: Record<string, number[]> = {};
+      ok.forEach(({ slot, e }) => { (files[slot] = files[slot] || []).push(e.result.staged_id); });
       const res = await api("/api/reconciliations", { method: "POST", json: { files, force } });
       setStage(STAGES.length);
       router.push(`/historico/${res.id}`);
@@ -79,21 +105,39 @@ export default function NovaConciliacao() {
     }
   }
 
+  const mapEntry = mapFor ? (slots[mapFor.slot] || []).find((e) => e.key === mapFor.key) : null;
+  const ignored = all.filter((x) => x.e.state === "mapping" || x.e.state === "error");
+
   return (
     <>
-      <PageHeader title="Nova conciliação" subtitle="Carregue os arquivos, confira a leitura e clique em Processar." />
+      <PageHeader title="Nova conciliação" subtitle="Envie receitas e despesas do sistema, o extrato e os relatórios da maquininha. Confira a leitura e clique em Processar." />
       <Steps current={step} />
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        {ORDER.map((k, i) => (
-          <SourceCard key={k} index={i + 1} source={k} slot={slots[k]} onFile={(f) => upload(k, f)} onRemove={() => remove(k)}
-            onMap={() => setMapFor(k)} onPreview={() => setPreviewFor(k)} />
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {SLOTS.map((s, i) => (
+          <SlotCard key={s.key} index={i + 1} def={s} entries={slots[s.key] || []} onFiles={(f) => addFiles(s, f)}
+            onRemove={(e) => remove(s.key, e)} onMap={(e) => setMapFor({ slot: s.key, key: e.key })} onPreview={(e) => setPreviewFor(e.result)}
+            onReplace={(e, f) => { const ne = { ...e, file: f, result: e.result }; patch(s.key, e.key, { file: f }); upload(s.key, ne); }}
+            onCanal={(e, canal) => { const ne = { ...e, canal }; patch(s.key, e.key, { canal }); upload(s.key, ne); }} />
         ))}
+      </div>
+      <div className="mt-4">
+        <button className="flex items-center gap-1 text-sm text-ink-500 hover:text-ink-900" onClick={() => setShowOptional(!showOptional)}>
+          <ChevronDown className={cx("h-4 w-4 transition", showOptional && "rotate-180")} /> Arquivo opcional: vendas da máquina de cartão
+        </button>
+        {showOptional && (
+          <div className="mt-3 max-w-2xl">
+            <SlotCard index={5} def={OPTIONAL} entries={slots.machine || []} onFiles={(f) => addFiles(OPTIONAL, f)}
+              onRemove={(e) => remove("machine", e)} onMap={(e) => setMapFor({ slot: "machine", key: e.key })} onPreview={(e) => setPreviewFor(e.result)}
+              onReplace={(e, f) => { patch("machine", e.key, { file: f }); upload("machine", { ...e, file: f }); }} onCanal={() => {}} />
+          </div>
+        )}
       </div>
 
       <div className="mt-6 flex flex-col items-start gap-3 rounded-xl border border-slate-200 bg-white p-5 shadow-card sm:flex-row sm:items-center sm:justify-between">
         <div className="text-sm text-ink-700">
-          {canProcess ? <><b>{ready.length} arquivo(s)</b> validado(s). Pronto para processar.</> :
-            <>Envie o <b>extrato bancário</b> e pelo menos mais um arquivo. A máquina de cartão é opcional quando o relatório da adquirente já traz as vendas.</>}
+          {canProcess ? <><b>{ok.length} arquivo(s)</b> validado(s). Pronto para processar.</> :
+            <>Envie o <b>extrato bancário</b> e pelo menos mais um arquivo (receitas, despesas ou adquirente).</>}
+          {ignored.length > 0 && <div className="mt-1 text-xs text-amber-700">{ignored.length} arquivo(s) com erro ou aguardando mapeamento não serão usados.</div>}
           <div className="mt-1 text-xs text-ink-500">Não tem arquivos agora? <Link className="text-brand-600 underline" href="/relatorios#demo">Baixe os arquivos de demonstração</Link>.</div>
         </div>
         <Button size="lg" onClick={() => process(false)} disabled={!canProcess} loading={processing}>
@@ -120,11 +164,11 @@ export default function NovaConciliacao() {
         {dup?.existing && <p className="mt-3 text-sm text-ink-500">Processamento <b>{dup.existing.code}</b>, versão {dup.existing.version}, em {dateTimeBR(dup.existing.created_at)}.</p>}
       </Modal>
 
-      {mapFor && slots[mapFor]?.result && (
-        <MappingModal source={mapFor} result={slots[mapFor].result} onClose={() => setMapFor(null)}
-          onApply={(mapping, header_row, save, name) => { const f = slots[mapFor].file!; setMapFor(null); upload(mapFor, f, { mapping, header_row, save, name }); }} />
+      {mapFor && mapEntry?.result && (
+        <MappingModal result={mapEntry.result} title={[...SLOTS, OPTIONAL].find((s) => s.key === mapFor.slot)?.title || ""} onClose={() => setMapFor(null)}
+          onApply={(mapping, header_row, save, name) => { const e = mapEntry; setMapFor(null); upload(mapFor.slot, e, { mapping, header_row, save, name }); }} />
       )}
-      {previewFor && slots[previewFor]?.result && <PreviewModal result={slots[previewFor].result} onClose={() => setPreviewFor(null)} />}
+      {previewFor && <PreviewModal result={previewFor} onClose={() => setPreviewFor(null)} />}
     </>
   );
 }
@@ -143,73 +187,103 @@ function Steps({ current }: { current: number }) {
   );
 }
 
-function SourceCard({ index, source, slot, onFile, onRemove, onMap, onPreview }: {
-  index: number; source: string; slot: Slot; onFile: (f: File) => void; onRemove: () => void; onMap: () => void; onPreview: () => void;
+function SlotCard({ index, def, entries, onFiles, onRemove, onMap, onPreview, onReplace, onCanal }: {
+  index: number; def: SlotDef; entries: Entry[]; onFiles: (f: File[]) => void; onRemove: (e: Entry) => void;
+  onMap: (e: Entry) => void; onPreview: (e: Entry) => void; onReplace: (e: Entry, f: File) => void; onCanal: (e: Entry, c: string) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [over, setOver] = useState(false);
-  const r = slot.result;
-  const drop = (e: DragEvent) => { e.preventDefault(); setOver(false); const f = e.dataTransfer.files?.[0]; if (f) onFile(f); };
+  const drop = (e: DragEvent) => { e.preventDefault(); setOver(false); const fs = Array.from(e.dataTransfer.files || []); if (fs.length) onFiles(fs); };
+  const allOk = entries.length > 0 && entries.every((e) => e.state === "ok");
+  const anyErr = entries.some((e) => e.state === "error");
+  const showDrop = entries.length === 0 || def.multi;
   return (
-    <div className={cx("rounded-xl border bg-white p-5 shadow-card transition",
-      slot.state === "ok" ? "border-emerald-200" : slot.state === "error" ? "border-rose-200" : slot.state === "mapping" ? "border-amber-200" : "border-slate-200")}>
+    <div className={cx("rounded-xl border bg-white p-5 shadow-card transition", allOk ? "border-emerald-200" : anyErr ? "border-rose-200" : "border-slate-200")}>
       <div className="flex items-start justify-between gap-3">
         <div>
-          <div className="text-xs font-medium uppercase tracking-wide text-ink-500">Arquivo {index}{source === "machine" && " · opcional"}</div>
-          <h3 className="font-semibold text-ink-900">{SOURCES[source].long}</h3>
-          <p className="mt-0.5 text-xs text-ink-500">{HINTS[source]}</p>
+          <div className="text-xs font-medium uppercase tracking-wide text-ink-500">Arquivo {index}{def.required ? " · obrigatório" : def.multi ? " · aceita vários" : ""}</div>
+          <h3 className="font-semibold text-ink-900">{def.title}</h3>
+          <p className="mt-0.5 text-xs text-ink-500">{def.hint}</p>
+          <p className="text-xs text-ink-400">{def.examples}</p>
         </div>
-        {slot.state === "ok" && <CheckCircle2 className="h-6 w-6 shrink-0 text-emerald-600" />}
-        {slot.state === "error" && <AlertCircle className="h-6 w-6 shrink-0 text-rose-600" />}
-        {slot.state === "mapping" && <Columns3 className="h-6 w-6 shrink-0 text-amber-600" />}
+        {allOk && <CheckCircle2 className="h-6 w-6 shrink-0 text-emerald-600" />}
       </div>
-      <input ref={input} type="file" accept={ACCEPT} className="hidden"
-        onChange={(e) => { const f = e.target.files?.[0]; if (f) onFile(f); e.target.value = ""; }} />
-      {!slot.file ? (
-        <button type="button" onClick={() => input.current?.click()} onDragOver={(e) => { e.preventDefault(); setOver(true); }}
-          onDragLeave={() => setOver(false)} onDrop={drop}
-          className={cx("mt-4 flex w-full flex-col items-center justify-center rounded-lg border-2 border-dashed px-4 py-8 text-sm transition",
-            over ? "border-brand-400 bg-brand-50" : "border-slate-300 hover:border-brand-400 hover:bg-slate-50")}>
-          <FileUp className="mb-2 h-7 w-7 text-ink-400" />
-          <span className="font-medium text-ink-700">Arraste o arquivo aqui ou clique para selecionar</span>
-          <span className="mt-1 text-xs text-ink-500">XLSX, XLS, CSV, OFX, TXT ou PDF · até 10 MB</span>
-        </button>
-      ) : (
-        <div className="mt-4 rounded-lg bg-slate-50 p-3" onDragOver={(e) => e.preventDefault()} onDrop={drop}>
-          <div className="flex items-center justify-between gap-2 text-sm">
-            <div className="min-w-0">
-              <div className="truncate font-medium text-ink-900" title={slot.file.name}>{slot.file.name}</div>
-              <div className="text-xs text-ink-500">{bytes(slot.file.size)}{r?.format && ` · ${r.format.toUpperCase()}`}</div>
-            </div>
-            <div className="flex shrink-0 gap-1">
-              <Button size="sm" variant="ghost" onClick={() => input.current?.click()} title="Substituir"><RefreshCw className="h-4 w-4" /></Button>
-              <Button size="sm" variant="ghost" onClick={onRemove} title="Remover"><Trash2 className="h-4 w-4" /></Button>
-            </div>
+      <input ref={input} type="file" accept={ACCEPT} multiple={def.multi} className="hidden"
+        onChange={(e) => { const fs = Array.from(e.target.files || []); if (fs.length) onFiles(fs); e.target.value = ""; }} />
+      <div className="mt-4 space-y-2" onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)} onDrop={drop}>
+        {entries.map((e) => <EntryRow key={e.key} entry={e} multi={!!def.multi} slot={def.key} onRemove={() => onRemove(e)} onMap={() => onMap(e)}
+          onPreview={() => onPreview(e)} onReplace={(f) => onReplace(e, f)} onCanal={(c) => onCanal(e, c)} />)}
+        {showDrop && (
+          <button type="button" onClick={() => input.current?.click()}
+            className={cx("flex w-full flex-col items-center justify-center rounded-lg border-2 border-dashed px-4 text-sm transition",
+              entries.length ? "py-3" : "py-7", over ? "border-brand-400 bg-brand-50" : "border-slate-300 hover:border-brand-400 hover:bg-slate-50")}>
+            {entries.length ? <span className="flex items-center gap-2 text-ink-700"><Plus className="h-4 w-4" /> Adicionar outro arquivo</span> : <>
+              <FileUp className="mb-2 h-7 w-7 text-ink-400" />
+              <span className="font-medium text-ink-700">Arraste {def.multi ? "os arquivos" : "o arquivo"} aqui ou clique para selecionar</span>
+              <span className="mt-1 text-xs text-ink-500">XLSX, XLS, CSV, OFX, TXT ou PDF · até 10 MB</span></>}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function EntryRow({ entry, multi, slot, onRemove, onMap, onPreview, onReplace, onCanal }: {
+  entry: Entry; multi: boolean; slot: string; onRemove: () => void; onMap: () => void; onPreview: () => void; onReplace: (f: File) => void; onCanal: (c: string) => void;
+}) {
+  const repl = useRef<HTMLInputElement>(null);
+  const r = entry.result;
+  const comp = r?.meta?.composicao as Record<string, number> | undefined;
+  return (
+    <div className={cx("rounded-lg p-3", entry.state === "error" ? "bg-rose-50" : entry.state === "mapping" ? "bg-amber-50" : "bg-slate-50")}>
+      <input ref={repl} type="file" accept={ACCEPT} className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) onReplace(f); e.target.value = ""; }} />
+      <div className="flex items-center justify-between gap-2 text-sm">
+        <div className="min-w-0">
+          <div className="truncate font-medium text-ink-900" title={entry.file.name}>{entry.file.name}</div>
+          <div className="text-xs text-ink-500">{bytes(entry.file.size)}{r?.format && ` · ${r.format.toUpperCase()}`}{r?.detected_label && slot === "acquirer" && ` · ${r.detected_label}`}</div>
+        </div>
+        <div className="flex shrink-0 gap-1">
+          <Button size="sm" variant="ghost" onClick={() => repl.current?.click()} title="Substituir"><RefreshCw className="h-4 w-4" /></Button>
+          <Button size="sm" variant="ghost" onClick={onRemove} title="Remover"><Trash2 className="h-4 w-4" /></Button>
+        </div>
+      </div>
+      {entry.state === "uploading" && <div className="mt-2 flex items-center gap-2 text-xs text-ink-500"><Loader2 className="h-3.5 w-3.5 animate-spin" />Validando conteúdo e identificando colunas...</div>}
+      {entry.state === "error" && <div className="mt-2 flex items-start gap-1.5 text-xs text-rose-700"><AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />{entry.error}</div>}
+      {entry.state === "mapping" && (
+        <div className="mt-2 text-xs text-amber-800">
+          Não identificamos automaticamente: {r?.missing?.join("; ") || "colunas obrigatórias"}.
+          <Button size="sm" variant="secondary" className="ml-2" onClick={onMap}><Columns3 className="h-3.5 w-3.5" /> Mapear colunas</Button>
+        </div>
+      )}
+      {entry.state === "ok" && r && (
+        <div className="mt-2 space-y-1.5 text-xs text-ink-700">
+          <div className="flex flex-wrap gap-1.5">
+            <Badge tone="emerald">{r.count} registros</Badge>
+            {r.meta?.periodo_inicio && <Badge>{dateBR(r.meta.periodo_inicio)} a {dateBR(r.meta.periodo_fim)}</Badge>}
+            <Badge>Total {brl(r.meta?.valor_total)}</Badge>
+            {r.meta?.banco && <Badge tone="brand">{r.meta.banco}{r.meta.conta ? ` · conta ${r.meta.conta}` : ""}</Badge>}
+            {r.meta?.a_receber_ou_pagar > 0 && <Badge tone="amber">{r.meta.a_receber_ou_pagar} em aberto/futuros</Badge>}
+            {r.template && <Badge tone="amber"><Wand2 className="mr-1 h-3 w-3" />Modelo: {r.template.name}</Badge>}
           </div>
-          {slot.state === "uploading" && <div className="mt-2 flex items-center gap-2 text-xs text-ink-500"><Loader2 className="h-3.5 w-3.5 animate-spin" />Validando conteúdo e identificando colunas...</div>}
-          {slot.state === "error" && <div className="mt-2 text-xs text-rose-700">{slot.error}</div>}
-          {slot.state === "mapping" && (
-            <div className="mt-2 text-xs text-amber-800">
-              Não identificamos automaticamente: {r?.missing?.join("; ") || "colunas obrigatórias"}.
-              <Button size="sm" variant="secondary" className="ml-2" onClick={onMap}><Columns3 className="h-3.5 w-3.5" /> Mapear colunas</Button>
+          {comp && Object.keys(comp).length > 1 && (
+            <div className="text-ink-500">Composição: {Object.entries(comp).map(([k, v]) => `${KIND_LABELS[k] || k} ${v}`).join(" · ")}</div>
+          )}
+          {slot === "acquirer" && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-ink-500">Canal:</span>
+              <select className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs" value={entry.canal || r.meta?.canal || "maquininha"}
+                onChange={(ev) => onCanal(ev.target.value)}>
+                <option value="maquininha">Maquininha (POS)</option>
+                <option value="link">Link de pagamento</option>
+              </select>
+              {r.meta?.estabelecimento && <span className="text-ink-500">Estabelecimento {r.meta.estabelecimento}</span>}
             </div>
           )}
-          {slot.state === "ok" && r && (
-            <div className="mt-2 space-y-1.5 text-xs text-ink-700">
-              <div className="flex flex-wrap gap-1.5">
-                <Badge tone="emerald">{r.count} registros</Badge>
-                {r.meta?.periodo_inicio && <Badge>{dateBR(r.meta.periodo_inicio)} a {dateBR(r.meta.periodo_fim)}</Badge>}
-                <Badge>Total {brl(r.meta?.valor_total)}</Badge>
-                {r.meta?.banco && <Badge tone="brand">{r.meta.banco}{r.meta.conta ? ` · conta ${r.meta.conta}` : ""}</Badge>}
-                {r.template && <Badge tone="amber"><Wand2 className="mr-1 h-3 w-3" />Modelo: {r.template.name}</Badge>}
-              </div>
-              {r.warnings?.map((w: string) => <div key={w} className="text-amber-700">{w}</div>)}
-              <div className="flex gap-2 pt-1">
-                <Button size="sm" variant="secondary" onClick={onPreview}><Eye className="h-3.5 w-3.5" /> Visualizar dados</Button>
-                {r.columns?.length > 0 && <Button size="sm" variant="ghost" onClick={onMap}><Columns3 className="h-3.5 w-3.5" /> Ajustar colunas</Button>}
-              </div>
-            </div>
-          )}
+          {r.warnings?.map((w: string) => <div key={w} className="text-amber-700">{w}</div>)}
+          <div className="flex gap-2 pt-1">
+            <Button size="sm" variant="secondary" onClick={onPreview}><Eye className="h-3.5 w-3.5" /> Visualizar dados</Button>
+            {r.columns?.length > 0 && <Button size="sm" variant="ghost" onClick={onMap}><Columns3 className="h-3.5 w-3.5" /> Ajustar colunas</Button>}
+          </div>
         </div>
       )}
     </div>
@@ -219,21 +293,21 @@ function SourceCard({ index, source, slot, onFile, onRemove, onMap, onPreview }:
 function PreviewModal({ result, onClose }: { result: any; onClose: () => void }) {
   const rows = result.records_preview || [];
   return (
-    <Modal open onClose={onClose} wide title={`Pré-visualização · ${result.source_label} · ${result.filename}`}>
+    <Modal open onClose={onClose} wide title={`Pré-visualização · ${result.slot_label || result.source_label} · ${result.filename}`}>
       <p className="mb-3 text-xs text-ink-500">Primeiros {rows.length} de {result.count} registros, já normalizados (datas DD/MM/AAAA, valores em BRL; positivo = entrada, negativo = saída).</p>
       <div className="overflow-x-auto">
         <table className="min-w-full text-xs">
           <thead className="bg-slate-50 text-left text-ink-500">
-            <tr><th className="px-2 py-2">Linha</th><th className="px-2 py-2">Data</th><th className="px-2 py-2">Liquidação</th><th className="px-2 py-2">Descrição</th><th className="px-2 py-2">Favorecido/Cartão</th><th className="px-2 py-2">Identificadores</th><th className="px-2 py-2 text-right">Valor</th></tr>
+            <tr><th className="px-2 py-2">Linha</th><th className="px-2 py-2">Data</th><th className="px-2 py-2">Descrição</th><th className="px-2 py-2">Favorecido/Cartão</th><th className="px-2 py-2">Tipo</th><th className="px-2 py-2">Identificadores</th><th className="px-2 py-2 text-right">Valor</th></tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {rows.map((r: any, i: number) => (
               <tr key={i}>
                 <td className="px-2 py-1.5 text-ink-500">{r.row}</td>
                 <td className="px-2 py-1.5">{dateBR(r.date)}</td>
-                <td className="px-2 py-1.5">{dateBR(r.settle_date)}</td>
                 <td className="max-w-xs truncate px-2 py-1.5">{r.description}</td>
                 <td className="max-w-[12rem] truncate px-2 py-1.5">{r.counterparty}</td>
+                <td className="px-2 py-1.5 text-ink-500">{[KIND_LABELS[r.kind] || r.kind, r.brand, r.modality, r.extra?.canal].filter(Boolean).join(" · ")}</td>
                 <td className="px-2 py-1.5 font-mono text-[11px] text-ink-500">{Object.entries(r.ids || {}).map(([k, v]) => `${k}:${v}`).join(" ")}</td>
                 <td className={cx("px-2 py-1.5 text-right tabular-nums", Number(r.amount) < 0 && "text-rose-700")}>{brl(r.amount)}</td>
               </tr>
@@ -245,18 +319,18 @@ function PreviewModal({ result, onClose }: { result: any; onClose: () => void })
   );
 }
 
-function MappingModal({ source, result, onClose, onApply }: {
-  source: string; result: any; onClose: () => void; onApply: (m: any, hr: number, save: boolean, name: string) => void;
+function MappingModal({ result, title, onClose, onApply }: {
+  result: any; title: string; onClose: () => void; onApply: (m: any, hr: number, save: boolean, name: string) => void;
 }) {
   const grid: string[][] = result.raw_grid_head || [];
   const [hr, setHr] = useState<number>(result.header_row ?? 0);
   const [mapping, setMapping] = useState<Record<string, number | "">>({ ...result.mapping });
   const [save, setSave] = useState(true);
-  const [name, setName] = useState(`Modelo ${SOURCES[source].long} · ${result.filename}`.slice(0, 120));
+  const [name, setName] = useState(`Modelo ${title} · ${result.filename}`.slice(0, 120));
   const cols = (grid[hr] || []).map((c, i) => c || `Coluna ${i + 1}`);
   const fields: any[] = result.fields || [];
   return (
-    <Modal open onClose={onClose} wide title={`Mapeamento de colunas · ${SOURCES[source].long}`}
+    <Modal open onClose={onClose} wide title={`Mapeamento de colunas · ${title}`}
       footer={<><Button variant="secondary" onClick={onClose}>Cancelar</Button>
         <Button onClick={() => onApply(Object.fromEntries(Object.entries(mapping).filter(([, v]) => v !== "")), hr, save, name)}>Aplicar mapeamento</Button></>}>
       <p className="text-sm text-ink-700">1. Clique na linha que contém os <b>cabeçalhos</b>. 2. Indique qual coluna corresponde a cada campo. Campos com * são obrigatórios (basta um de cada grupo).</p>

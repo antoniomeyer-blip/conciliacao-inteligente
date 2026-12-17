@@ -34,7 +34,7 @@ export function StatusDonut({ data }: { data: Record<string, { registros: number
 }
 
 export function SourceBars({ data }: { data: Record<string, { registros: number; conciliados: number }> }) {
-  const rows = ["erp", "bank", "machine", "acquirer"].filter((k) => data[k]).map((k) => ({
+  const rows = ["erp", "bank", "acquirer", "payments", "machine"].filter((k) => data[k]).map((k) => ({
     name: SOURCES[k].label, Conciliados: data[k].conciliados, Pendentes: data[k].registros - data[k].conciliados,
   }));
   return (

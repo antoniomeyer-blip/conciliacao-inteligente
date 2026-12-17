@@ -5,9 +5,10 @@ import hashlib
 from decimal import Decimal
 
 from .common import ParseError
-from .mapping import SOURCES, parse_grid
+from .common import norm
+from .mapping import SOURCES, auto_map, find_header_row, parse_grid
 from .ofx import parse_ofx
-from .tabular import detect_format, read_grid
+from .tabular import detect_format, read_grid, read_pdf_statement_text
 
 ALLOWED_EXT = {".xlsx", ".xlsm", ".xls", ".csv", ".ofx", ".txt", ".pdf", ".qfx"}
 MAX_BYTES = 10 * 1024 * 1024
@@ -15,8 +16,27 @@ MAX_BYTES = 10 * 1024 * 1024
 __all__ = ["ParseError", "parse_file", "SOURCES", "ALLOWED_EXT", "MAX_BYTES"]
 
 
+def _looks_like_payments(grid: list[list]) -> bool:
+    """Relatório de pagamentos realizados (uma linha por ordem de pagamento/crédito em conta)."""
+    hr = find_header_row(grid, "payments")
+    if hr is None:
+        return False
+    mp = auto_map([str(c or "") for c in grid[hr]], "acquirer")
+    return "payment_order" in mp and "gross" not in mp and "brand" not in mp
+
+
+def _merchant(grid: list[list]) -> str | None:
+    for row in grid[:10]:
+        cells = [str(c or "").strip() for c in row]
+        for i, c in enumerate(cells[:-1]):
+            if "merchant" in norm(c) or "estabelecimento" in norm(c):
+                if cells[i + 1]:
+                    return cells[i + 1]
+    return None
+
+
 def parse_file(filename: str, data: bytes, source: str, settings: dict,
-               mapping: dict | None = None, header_row: int | None = None) -> dict:
+               mapping: dict | None = None, header_row: int | None = None, canal: str | None = None) -> dict:
     if source not in SOURCES:
         raise ParseError("Origem de arquivo inválida.")
     ext = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
@@ -35,8 +55,21 @@ def parse_file(filename: str, data: bytes, source: str, settings: dict,
                   "warnings": [], "columns": [], "mapping": {}, "preview": [], "missing": []}
     else:
         grid = read_grid(fmt, data)
+        if source in ("acquirer", "payments") and mapping is None:
+            source = "payments" if _looks_like_payments(grid) else "acquirer"
         result = parse_grid(grid, source, settings, mapping, header_row)
+        if fmt == "pdf" and source == "bank" and result["needs_mapping"] and mapping is None:
+            result = parse_grid(read_pdf_statement_text(data), source, settings, None, 0)
         result["meta"] = {"formato": fmt.upper()}
+        if source in ("acquirer", "payments"):
+            merchant = _merchant(grid)
+            canal = canal or ("link" if "link" in norm(filename) else "maquininha")
+            result["meta"].update(estabelecimento=merchant, canal=canal,
+                                  tipo="pagamentos_realizados" if source == "payments" else "vendas_recebidas")
+            for r in result["records"]:
+                r["extra"]["canal"] = canal
+                if merchant:
+                    r["extra"]["estabelecimento"] = merchant
         if result["records"]:
             dates = sorted(r["date"] for r in result["records"] if r.get("date"))
             if dates:

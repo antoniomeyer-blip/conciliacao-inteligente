@@ -7,7 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { PageHeader } from "@/components/AppShell";
 import { Alert, Badge, Button, Empty, Spinner, inputCls } from "@/components/ui";
 import { api, getUser } from "@/lib/api";
-import { SOURCES, brl, dateBR, dateTimeBR, pct } from "@/lib/format";
+import { SLOTS, SOURCES, brl, dateBR, dateTimeBR, pct } from "@/lib/format";
 
 export default function Historico() {
   const router = useRouter();
@@ -55,7 +55,7 @@ export default function Historico() {
                     <td className="px-4 py-3"><Link href={`/historico/${r.id}`} className="font-medium text-brand-700 hover:underline">{r.code}</Link> <Badge tone={r.version > 1 ? "amber" : "slate"}>v{r.version}</Badge></td>
                     <td className="whitespace-nowrap px-4 py-3 text-ink-700">{dateTimeBR(r.created_at)}</td>
                     <td className="whitespace-nowrap px-4 py-3 text-ink-700">{dateBR(r.period_start)} a {dateBR(r.period_end)}</td>
-                    <td className="px-4 py-3 text-xs text-ink-500">{r.files.map((f: any) => <div key={f.source} className="max-w-[16rem] truncate" title={f.filename}><b className="text-ink-700">{SOURCES[f.source]?.label}:</b> {f.filename} ({f.registros})</div>)}</td>
+                    <td className="px-4 py-3 text-xs text-ink-500">{r.files.map((f: any) => <div key={f.sha256} className="max-w-[16rem] truncate" title={f.filename}><b className="text-ink-700">{SLOTS[f.source] || SOURCES[f.source]?.label}:</b> {f.filename} ({f.registros})</div>)}</td>
                     <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums">{brl(r.totals.total_conciliado)}</td>
                     <td className="px-4 py-3 text-right tabular-nums">{pct(r.totals.percentual_conciliacao)}</td>
                     <td className="px-4 py-3 text-right tabular-nums">{r.totals.total_divergencias}</td>

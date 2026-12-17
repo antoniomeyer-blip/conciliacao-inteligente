@@ -18,6 +18,7 @@ SOURCES = {
     "bank": "Extrato bancário",
     "machine": "Máquina de cartão",
     "acquirer": "Adquirente/liquidação",
+    "payments": "Pagamentos realizados (adquirente)",
 }
 
 FIELD_LABELS = {
@@ -35,12 +36,13 @@ FIELD_LABELS = {
 }
 
 SYNONYMS: dict[str, list[str]] = {
-    "date": ["data", "data da transacao", "data transacao", "data da venda", "data venda", "data lancamento",
+    "date": ["data", "dia", "data da transacao", "data transacao", "data da venda", "data venda", "data lancamento",
              "data do lancamento", "data movimento", "dt lancamento", "data operacao", "data/hora", "data hora",
              "data de emissao", "emissao", "data competencia"],
     "settle_date": ["data do pagamento", "data pagamento", "pagamento", "data de pagamento", "data liquidacao",
                     "data de liquidacao", "data do credito", "data credito", "data de recebimento",
-                    "data recebimento", "data baixa", "data da baixa", "data de credito"],
+                    "data recebimento", "data baixa", "data da baixa", "data de credito",
+                    "data efetiva pagamento", "data efetiva de pagamento"],
     "expected_date": ["data prevista de liquidacao", "previsao de pagamento", "data prevista", "data prevista de pagamento"],
     "due_date": ["vencimento", "data de vencimento", "data vencimento"],
     "time": ["hora", "horario", "hora da transacao"],
@@ -51,7 +53,7 @@ SYNONYMS: dict[str, list[str]] = {
     "gross": ["valor bruto", "valor parcela bruto", "bruto", "valor da venda", "valor venda", "valor bruto da parcela"],
     "fee": ["desconto parcela", "taxa", "valor taxa", "taxa adm", "taxa administrativa", "valor desconto", "mdr",
             "tarifa", "valor da taxa", "desconto"],
-    "net": ["valor parcela liquido", "valor liquido", "liquido", "valor liquido da parcela", "valor a receber",
+    "net": ["valor parcela liquido", "valor liquido", "valor pagamento liquido", "valor do pagamento liquido", "liquido", "valor liquido da parcela", "valor a receber",
             "valor liquido parcela"],
     "revenue": ["receita", "receitas", "valor receita"],
     "expense": ["despesa", "despesas", "valor despesa"],
@@ -66,7 +68,8 @@ SYNONYMS: dict[str, list[str]] = {
     "auth": ["numero da autorizacao", "autorizacao", "cod. autorizacao", "codigo de autorizacao", "cod autorizacao",
              "n autorizacao", "codigo autorizacao"],
     "sale_id": ["id venda", "codigo da venda", "cod venda", "id da venda", "rrn", "tid", "codigo venda"],
-    "payment_order": ["n ordem de pagamento", "ordem de pagamento", "id pagamento", "numero do pagamento"],
+    "payment_order": ["n ordem de pagamento", "ordem de pagamento", "id pagamento", "numero do pagamento",
+                      "numero ordem pagamento", "numero da ordem de pagamento", "ordem pagamento"],
     "brand": ["bandeira", "bandeira do cartao"],
     "method": ["forma de pagamento", "forma pagamento", "tipo", "modalidade", "produto", "tipo de pagamento",
                "meio de pagamento", "tipo de transacao", "tipo cartao"],
@@ -77,7 +80,7 @@ SYNONYMS: dict[str, list[str]] = {
     "plan_total": ["total plano de venda", "valor total da venda", "valor total venda"],
     "cancel_flag": ["indicador de cancelamento da venda", "cancelamento", "cancelada", "indicador de cancelamento"],
     "cd_flag": ["indicador credito/debito", "c/d", "d/c", "natureza do lancamento"],
-    "status": ["status", "situacao", "situacao do pagamento", "status da venda"],
+    "status": ["status", "situacao", "situacao do pagamento", "status da venda", "descricao status pagamento", "pg"],
     "card": ["numero do cartao", "cartao", "n cartao"],
     "nature": ["natureza", "tipo de lancamento"],
     "category": ["categoria", "plano de contas"],
@@ -96,7 +99,10 @@ SOURCE_FIELDS = {
                  "cd_flag", "status", "card"],
 }
 
+SOURCE_FIELDS["payments"] = ["settle_date", "payment_order", "net", "amount", "status"]
+
 REQUIRED = {
+    "payments": [["settle_date"], ["net", "amount"]],
     "bank": [["date"], ["amount", "credit", "debit"]],
     "erp": [["date", "settle_date", "due_date"], ["amount", "revenue", "expense", "paid_amount"]],
     "machine": [["date"], ["gross", "amount"]],
@@ -205,6 +211,37 @@ def detect_brand(text, brands: list[dict]) -> str | None:
     return None
 
 
+def classify_erp(rec: dict, account: str, method: str, doc: str, sign: int, brands: list[dict]) -> None:
+    """Classifica o lançamento do ERP pela conta e forma de pagamento.
+
+    - cartao: recebimento por adquirente (ex.: conta/forma "Sipag Master Card Crédito"); link de pagamento quando
+      o documento contém "link".
+    - dinheiro / troca: não transitam pela conta bancária.
+    - cartao_empresa: despesa paga no cartão de crédito da empresa (aparece só na fatura).
+    """
+    text = norm(f"{account} {method}")
+    m = norm(method)
+    acc = norm(account)
+    rec["extra"]["origem_valor"] = None
+    if "troca" in m:
+        rec["kind"] = "troca"
+    elif "dinheiro" in m or "especie" in m or acc.startswith("caixa"):
+        rec["kind"] = "dinheiro"
+    elif sign < 0 and ("cartao" in m and ("credito" in m or "sicoob" in m or m == "cartao")):
+        rec["kind"] = "cartao_empresa"
+    elif "pix" in m:
+        rec["kind"] = "pix"
+    elif sign > 0 and (brand := detect_brand(text, brands)) and \
+            (any(x in text for x in ("sipag", "cielo", "rede", "stone", "getnet", "pagseguro", "safrapay", "vero"))
+             or "credito" in m or "debito" in m):
+        rec["kind"] = "cartao"
+        rec["brand"] = brand
+        rec["modality"] = detect_modality(method) or detect_modality(account) or "credito"
+        rec["extra"]["canal"] = "link" if "link" in norm(doc) else "maquininha"
+    else:
+        rec["kind"] = None
+
+
 def _installments(text) -> tuple[int | None, int | None]:
     s = _text(text)
     m = re.match(r"^\s*(\d+)\s*(?:de|/)\s*(\d+)", s, re.I)
@@ -239,6 +276,13 @@ def normalize_rows(grid, header_row: int, mapping: dict[str, int], source: str, 
     headers = grid[header_row]
     data_rows = grid[header_row + 1:]
     brands = settings.get("bandeiras", [])
+    # Relatórios que trazem só o dia (ex.: PDF do ERP com o mês "11/2026" no cabeçalho)
+    month_ref = None
+    for row in grid[: header_row + 1]:
+        for c in row:
+            mm = re.fullmatch(r"\s*(\d{2})/(\d{4})\s*", str(c or ""))
+            if mm:
+                month_ref = (int(mm.group(2)), int(mm.group(1)))
     hints = {}
     for f in ("amount", "credit", "debit", "gross", "fee", "net", "revenue", "expense", "paid_amount", "plan_total"):
         if f in mapping:
@@ -255,8 +299,18 @@ def normalize_rows(grid, header_row: int, mapping: dict[str, int], source: str, 
         line = header_row + offset + 2  # número da linha no arquivo (1-based, após cabeçalho)
         if not row or all(_cell(row, i) is None for i in range(len(row))):
             continue
-        g = lambda f: _cell(row, mapping.get(f)) if f in mapping else None  # noqa: E731
+        g0 = lambda f: _cell(row, mapping.get(f)) if f in mapping else None  # noqa: E731
+
+        def g(f, _g0=g0):
+            v = _g0(f)
+            if month_ref and f in ("date", "settle_date", "due_date") and re.fullmatch(r"\d{1,2}", _text(v)):
+                return f"{int(_text(v)):02d}/{month_ref[1]:02d}/{month_ref[0]}"
+            return v
         first = norm(_text(row[0])) if row else ""
+        mh = re.fullmatch(r"\s*(\d{2})/(\d{4})\s*", _text(row[0]) if row else "")
+        if mh and all(_cell(row, i) is None for i in range(1, len(row))):
+            month_ref = (int(mh.group(2)), int(mh.group(1)))  # novo bloco mensal no relatório
+            continue
         if first.startswith("total") or first.startswith("subtotal"):
             continue
         rec: dict = {"row": line, "ids": {}, "extra": {}, "raw": _raw(headers, row)}
@@ -307,11 +361,33 @@ def normalize_rows(grid, header_row: int, mapping: dict[str, int], source: str, 
                        description=scrub(_text(g("description"))).replace("\n", " "),
                        counterparty=scrub(_text(g("counterparty"))), method=_text(g("method")) or None,
                        installment=inst, installments=insts)
-            rec["extra"].update(data_lancamento=_iso(d), vencimento=_iso(due), pago=bool(settle or paid),
+            if "settle_date" in mapping or "paid_amount" in mapping:
+                pago = bool(settle or paid)
+            elif "status" in mapping:  # ex.: PDF do ERP com coluna "PG" (pago) em vez da data de pagamento
+                pago = norm(_text(g("status"))) in ("pg", "pago", "paga", "quitado", "baixado", "liquidado", "sim", "s")
+            else:
+                pago = True
+            rec["extra"].update(data_lancamento=_iso(d), vencimento=_iso(due), pago=pago,
                                 categoria=_text(g("category")) or None, conta=_text(g("account")) or None,
                                 status=_text(g("status")) or None)
             if (doc := clean_id(g("doc"))):
                 rec["ids"]["doc"] = doc
+            classify_erp(rec, _text(g("account")), _text(g("method")), _text(g("doc")), sign, brands)
+
+        elif source == "payments":
+            settle = parse_date(g("settle_date"))
+            net = money(row, "net")
+            if net is None:
+                net = money(row, "amount")
+            if settle is None or net is None:
+                skipped += 1
+                continue
+            status = _text(g("status"))
+            rec.update(date=_iso(settle), settle_date=_iso(settle), amount=str(net), net=str(net), kind="pagamento",
+                       status_src=status or None, description=f"Ordem de pagamento {_text(g('payment_order'))}".strip(),
+                       counterparty="")
+            if (po := clean_id(g("payment_order"))):
+                rec["ids"]["payment_order"] = po
 
         else:  # machine / acquirer
             d = parse_date(g("date"))
@@ -367,7 +443,7 @@ def normalize_rows(grid, header_row: int, mapping: dict[str, int], source: str, 
         records.append(rec)
 
     if skipped:
-        warnings.append(f"{skipped} linha(s) ignorada(s) por não conterem data/valor válidos.")
+        warnings.append(f"{skipped} linha(s) ignorada(s) sem data/valor válidos (totais, subtítulos ou valor zero).")
     if declined:
         warnings.append(f"{declined} transação(ões) negada(s)/não autorizada(s) desconsiderada(s): não geram recebimento.")
     return records, warnings

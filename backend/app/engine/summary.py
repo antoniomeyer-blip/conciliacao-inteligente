@@ -5,6 +5,8 @@ from collections import defaultdict
 from decimal import Decimal
 
 ACTIVE = ("auto", "aprovado")
+NOT_RECONCILED = ("nao_localizado_banco", "nao_localizado_sistema", "pendente_liquidacao", "duplicidade",
+                  "sem_movimento_bancario")
 DIVERGENCE = ("divergencia_valor", "divergencia_data", "taxa_divergente", "analise_manual", "duplicidade")
 
 
@@ -16,12 +18,14 @@ def summarize(transactions: list[dict], matches: list[dict]) -> dict:
     states = {m["id"]: m["state"] for m in matches}
 
     def reconciled(t) -> bool:
-        return any(states.get(mid) in ACTIVE for mid in (t.get("match_ids") or []))
+        return t["status"] not in NOT_RECONCILED and any(states.get(mid) in ACTIVE for mid in (t.get("match_ids") or []))
 
     by_source = defaultdict(lambda: {"registros": 0, "valor": Decimal(0), "conciliados": 0})
     by_status = defaultdict(lambda: {"registros": 0, "valor": Decimal(0)})
     by_day = defaultdict(lambda: {"conciliado": Decimal(0), "nao_conciliado": Decimal(0)})
-    valid = [t for t in transactions if t["status"] != "duplicidade"]
+    # Base do percentual: o que já podia ser conciliado (exclui duplicidades, itens sem movimento bancário e
+    # parcelas/títulos ainda pendentes de liquidação)
+    valid = [t for t in transactions if t["status"] not in ("duplicidade", "sem_movimento_bancario", "pendente_liquidacao")]
     for t in transactions:
         amt = _d(t["amount"])
         s = by_source[t["source"]]
@@ -35,9 +39,14 @@ def summarize(transactions: list[dict], matches: list[dict]) -> dict:
             by_day[t["date"]]["conciliado" if reconciled(t) else "nao_conciliado"] += abs(amt)
 
     has_machine = any(t["source"] == "machine" for t in transactions)
-    sales_src = "machine" if has_machine else "acquirer"
-    total_vendas = sum((_d(t.get("gross") or t["amount"]) for t in transactions
-                        if t["source"] == sales_src and t.get("kind") in (None, "venda")), Decimal(0))
+    has_acq = any(t["source"] == "acquirer" for t in transactions)
+    if has_machine or has_acq:
+        sales_src = "machine" if has_machine else "acquirer"
+        total_vendas = sum((_d(t.get("gross") or t["amount"]) for t in transactions
+                            if t["source"] == sales_src and t.get("kind") in (None, "venda")), Decimal(0))
+    else:  # recebimentos de cartão lançados nas receitas do sistema
+        total_vendas = sum((_d(t["amount"]) for t in transactions if t["source"] == "erp" and t.get("kind") == "cartao"),
+                           Decimal(0))
     bank = [t for t in transactions if t["source"] == "bank" and t["status"] != "duplicidade"]
     total_recebido = sum((_d(t["amount"]) for t in bank if _d(t["amount"]) > 0), Decimal(0))
     bank_abs = sum((abs(_d(t["amount"])) for t in bank), Decimal(0))
@@ -67,6 +76,10 @@ def summarize(transactions: list[dict], matches: list[dict]) -> dict:
         "taxas_adquirencia": str(taxas),
         "transacoes": len(transactions),
         "conciliadas": rec_count,
+        "sem_movimento_bancario": str(sum((abs(_d(t["amount"])) for t in transactions
+                                          if t["status"] == "sem_movimento_bancario"), Decimal(0))),
+        "receitas_erp": str(sum((_d(t["amount"]) for t in transactions if t["source"] == "erp" and _d(t["amount"]) > 0), Decimal(0))),
+        "despesas_erp": str(sum((_d(t["amount"]) for t in transactions if t["source"] == "erp" and _d(t["amount"]) < 0), Decimal(0))),
         "sugestoes_pendentes": sum(1 for m in matches if m["state"] == "sugerido"),
         "por_status": {k: money(v) for k, v in by_status.items()},
         "por_dia": [{"data": d, **money(v)} for d, v in sorted(by_day.items())],

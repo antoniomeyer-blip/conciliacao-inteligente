@@ -20,7 +20,7 @@ router = APIRouter(prefix="/api", tags=["conciliacoes"])
 
 
 class ProcessIn(BaseModel):
-    files: dict[str, int]
+    files: dict[str, int | list[int]]
     force: bool = False
 
 
@@ -107,18 +107,25 @@ def _run_and_store(db: Session, user: User, records: dict, files_info: list, gro
 
 @router.post("/reconciliations")
 def process(body: ProcessIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    files = {k: v for k, v in body.files.items() if v}
-    if "bank" not in files:
-        raise HTTPException(422, "O extrato bancário é obrigatório para conciliar.")
-    if len(files) < 2:
-        raise HTTPException(422, "Envie o extrato bancário e pelo menos mais um arquivo (ERP, máquina ou adquirente).")
-    staged = {}
-    for source, sid in files.items():
+    ids: list[tuple[str, int]] = []
+    for slot, v in body.files.items():
+        for sid in (v if isinstance(v, list) else [v]):
+            if sid:
+                ids.append((slot, sid))
+    staged: list[StagedFile] = []
+    for slot, sid in ids:
         sf = db.get(StagedFile, sid)
-        if not sf or sf.company_id != user.company_id or sf.source != source:
-            raise HTTPException(404, f"Arquivo de '{SOURCE_LABELS.get(source, source)}' não encontrado. Envie novamente.")
-        staged[source] = sf
-    group_key = hashlib.sha256("|".join(f"{s}:{staged[s].sha256}" for s in sorted(staged)).encode()).hexdigest()
+        if not sf or sf.company_id != user.company_id or sf.source != slot:
+            raise HTTPException(404, f"Um dos arquivos ({slot}) não foi encontrado. Envie novamente.")
+        staged.append(sf)
+    if not any((sf.meta or {}).get("origem", sf.source) == "bank" for sf in staged):
+        raise HTTPException(422, "O extrato bancário é obrigatório para conciliar.")
+    if len(staged) < 2:
+        raise HTTPException(422, "Envie o extrato bancário e pelo menos mais um arquivo (receitas, despesas ou adquirente).")
+    hashes = [sf.sha256 for sf in staged]
+    if len(set(hashes)) != len(hashes):
+        raise HTTPException(422, "O mesmo arquivo foi enviado mais de uma vez. Remova a cópia duplicada.")
+    group_key = hashlib.sha256("|".join(sorted(f"{sf.source}:{sf.sha256}" for sf in staged)).encode()).hexdigest()
     existing = db.scalars(select(Reconciliation).where(
         Reconciliation.company_id == user.company_id, Reconciliation.group_key == group_key)
         .order_by(Reconciliation.version.desc())).first()
@@ -126,15 +133,20 @@ def process(body: ProcessIn, user: User = Depends(current_user), db: Session = D
         raise HTTPException(409, {"message": "Estes mesmos arquivos já foram processados. Deseja criar uma nova versão?",
                                   "existing": {"id": existing.id, "code": existing.code, "version": existing.version,
                                                "created_at": existing.created_at.isoformat()}})
-    period = None
-    bm = staged["bank"].meta or {}
-    if bm.get("periodo_inicio") and bm.get("periodo_fim"):
-        period = (date.fromisoformat(bm["periodo_inicio"]), date.fromisoformat(bm["periodo_fim"]))
-    records = {s: sf.records for s, sf in staged.items()}
-    files_info = [{"source": s, "filename": sf.filename, "sha256": sf.sha256, "size": sf.size, "format": sf.format,
-                   "registros": len(sf.records), "meta": sf.meta} for s, sf in staged.items()]
+    records: dict[str, list] = {}
+    starts, ends = [], []
+    for sf in staged:
+        origem = (sf.meta or {}).get("origem", sf.source)
+        records.setdefault(origem, []).extend(sf.records)
+        if origem == "bank" and (sf.meta or {}).get("periodo_inicio"):
+            starts.append(sf.meta["periodo_inicio"])
+            ends.append(sf.meta["periodo_fim"])
+    period = (date.fromisoformat(min(starts)), date.fromisoformat(max(ends))) if starts else None
+    files_info = [{"source": sf.source, "origem": (sf.meta or {}).get("origem", sf.source), "filename": sf.filename,
+                   "sha256": sf.sha256, "size": sf.size, "format": sf.format, "registros": len(sf.records),
+                   "meta": sf.meta} for sf in staged]
     rec = _run_and_store(db, user, records, files_info, group_key, period, existing)
-    for sf in staged.values():  # não manter dados de arquivos além do necessário
+    for sf in staged:  # não manter dados de arquivos além do necessário
         db.delete(sf)
     audit(db, user, "processar_conciliacao", "reconciliation", rec.id, codigo=rec.code, versao=rec.version,
           arquivos=[f["filename"] for f in files_info], tempo_ms=rec.duration_ms,
@@ -152,9 +164,11 @@ def reprocess(rid: int, user: User = Depends(current_user), db: Session = Depend
         records.setdefault(t.source, []).append(t.data)
     period = (date.fromisoformat(old.period_start), date.fromisoformat(old.period_end)) \
         if old.period_start and old.period_end else None
-    bank_meta = next((f.get("meta", {}) for f in old.files if f["source"] == "bank"), {})
-    if bank_meta.get("periodo_inicio"):
-        period = (date.fromisoformat(bank_meta["periodo_inicio"]), date.fromisoformat(bank_meta["periodo_fim"]))
+    bank_metas = [f.get("meta", {}) for f in old.files if f.get("origem", f["source"]) == "bank"
+                  and f.get("meta", {}).get("periodo_inicio")]
+    if bank_metas:
+        period = (date.fromisoformat(min(m["periodo_inicio"] for m in bank_metas)),
+                  date.fromisoformat(max(m["periodo_fim"] for m in bank_metas)))
     rec = _run_and_store(db, user, records, old.files, old.group_key, period, old)
     audit(db, user, "reprocessar_conciliacao", "reconciliation", rec.id, origem=old.code, versao=rec.version)
     db.commit()
@@ -266,7 +280,8 @@ def decide(rid: int, mid: int, body: DecisionIn, user: User = Depends(current_us
     stamp = f"{user.name} em {datetime.now().strftime('%d/%m/%Y %H:%M')}"
     m.state = "aprovado" if body.decision == "aprovar" else "rejeitado"
     m.decided_by, m.decided_at, m.note = user.id, datetime.now(timezone.utc), body.note
-    other = {x.code: x.state for x in db.scalars(select(Match).where(Match.reconciliation_id == r.id))}
+    all_m = {x.code: x for x in db.scalars(select(Match).where(Match.reconciliation_id == r.id))}
+    other = {c: x.state for c, x in all_m.items()}
     other[m.code] = m.state
     txs = db.scalars(select(Transaction).where(Transaction.reconciliation_id == r.id,
                                                Transaction.uid.in_(m.left + m.right))).all()
@@ -277,6 +292,12 @@ def decide(rid: int, mid: int, body: DecisionIn, user: User = Depends(current_us
             t.justification = f"{t.justification} Aprovado por {stamp}." + (f" Obs.: {body.note}" if body.note else "")
         else:
             active = [c for c in t.match_ids if other.get(c) in ("auto", "aprovado", "sugerido") and c != m.code]
+            if t.source == "bank" and t.kind in ("cartao", "cartao_debito") and m.rule.startswith("erp_cartao"):
+                active = []  # sem a receita do sistema, o crédito volta a "Não localizado no sistema"
+            if active:
+                t.status = all_m[active[0]].status
+                t.justification = (f"{all_m[active[0]].justification} Sugestão {m.code} rejeitada por {stamp}."
+                                   + (f" Motivo: {body.note}" if body.note else ""))
             if not active:
                 t.status = t.unmatched_status
                 t.justification = (f"{t.unmatched_justification} Sugestão {m.code} rejeitada por {stamp}."

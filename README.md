@@ -11,7 +11,7 @@ Aplicação web para conciliação financeira automática entre quatro fontes: *
 
 | Área | O que faz |
 |---|---|
-| Upload | 4 áreas com arrastar e soltar; XLSX, XLS, CSV, OFX, TXT e PDF tabular; validação por conteúdo (assinatura binária), não pela extensão; limite de 10 MB |
+| Upload | Áreas separadas para **Receitas**, **Despesas**, **Extrato bancário** e **Maquininha/adquirente** (aceita vários arquivos: pagamentos realizados da maquininha e do link, vendas recebidas detalhadas), além de vendas da máquina (opcional); arrastar e soltar; XLSX, XLS, CSV, OFX, TXT e PDF tabular; validação por conteúdo (assinatura binária), não pela extensão; limite de 10 MB |
 | Leitura | OFX SGML 1.02 e XML 2.x (inclusive Windows-1252); CSV com preâmbulo, `;`/`,`/tab, campos multilinha; detecção automática de cabeçalho e colunas por sinônimos |
 | Mapeamento | Quando as colunas obrigatórias não são reconhecidas, abre a tela de mapeamento manual; o modelo pode ser salvo e é reaplicado automaticamente pelo layout do cabeçalho |
 | Motor | 5 níveis determinísticos (abaixo). Nunca concilia de forma ambígua: casos com mais de um candidato vão para análise manual |
@@ -21,6 +21,20 @@ Aplicação web para conciliação financeira automática entre quatro fontes: *
 | Histórico | Cada processamento gravado com código, período, arquivos (hash SHA-256), totais e responsável; alerta de reprocessamento dos mesmos arquivos; versões |
 | Configurações | Tolerâncias, regras, taxas por operadora/bandeira/modalidade/parcelas, bandeiras, descritores de adquirente no extrato, contas, modelos de importação, usuários, auditoria |
 | Segurança | JWT + bcrypt, papéis admin/analista, isolamento por empresa, log de auditoria, cartões e contas mascarados, CPF removido de descrições, arquivos originais não armazenados |
+
+### Receitas e despesas em arquivos separados
+
+Os dois arquivos do sistema financeiro são importados em áreas próprias e conciliados juntos contra o extrato. Cada receita é classificada pela **conta** e **forma de pagamento**:
+
+| Classificação | Exemplo no ERP | Como é conciliada |
+|---|---|---|
+| Recebimento de cartão (maquininha) | Conta/forma "Sipag Master Card Crédito" | Soma do dia por bandeira + modalidade = crédito da adquirente no extrato (tolerância de 1 centavo por item, arredondamento do líquido) |
+| Recebimento de cartão (link de pagamento) | Documento com "link" | O ERP lança o **bruto**; o banco credita o líquido. Bruto − taxa do canal "link" (1,46%, configurável) = crédito, venda a venda, aceitando datas próximas |
+| PIX/depósito | "Depósito em conta", "Sipag Pix" | Valor e data (com tolerância), desempate por nome do pagador |
+| Sem movimentação bancária | "Dinheiro", contas "Caixa - …", "Troca de serviços", despesas no "Cartão Sicoob/Cartão de crédito" | Status próprio **Sem movimentação bancária** (fora da base do percentual) |
+| Em aberto / parcelas futuras | Sem data de pagamento ou após o fim do extrato | **Pendente de liquidação** (fora da base do percentual) |
+
+Boletos de tributos e concessionárias (INSS, Simples, telefonia) são aceitos quando debitados como convênio. O relatório **Pagamentos realizados** da adquirente (uma ordem por crédito) confirma cada crédito de cartão do extrato; crédito confirmado pela adquirente sem receita correspondente no ERP fica como **Não localizado no sistema**.
 
 ### Níveis de correspondência
 

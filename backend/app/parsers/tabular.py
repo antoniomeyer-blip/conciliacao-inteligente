@@ -119,6 +119,52 @@ def read_pdf(data: bytes) -> list[list]:
     return rows
 
 
+_STMT_LINE = re.compile(
+    r"^(\d{2}/\d{2}(?:/\d{2,4})?)\s+(?:(\S+)\s+)?(.+?)\s+(-?\s?R\$\s?-?[\d\.]+,\d{2}\s?[CD]?|-?[\d\.]+,\d{2}\s?[CD])$")
+_PERIOD = re.compile(r"per[ií]odo:?\s*(\d{2}/\d{2}/(\d{4}))\s*(?:-|a|até)\s*(\d{2}/\d{2}/(\d{4}))", re.I)
+
+
+def read_pdf_statement_text(data: bytes) -> list[list]:
+    """Extrato em PDF sem tabela (ex.: Internet Banking Sicoob): linhas 'DD/MM DOC HISTÓRICO R$ 0,00C|D',
+    seguidas de linhas de complemento. O ano vem do período informado no cabeçalho."""
+    import pdfplumber
+
+    lines: list[str] = []
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        for page in pdf.pages:
+            lines.extend((page.extract_text() or "").splitlines())
+    start_year = end_year = None
+    for ln in lines[:40]:
+        m = _PERIOD.search(ln)
+        if m:
+            start_year, end_year = m.group(2), m.group(4)
+            start_month = int(m.group(1)[3:5])
+            break
+    rows: list[list] = [["Data", "Documento", "Histórico", "Informações complementares", "Valor"]]
+    current = None
+    for ln in lines:
+        ln = ln.strip()
+        if re.match(r"^(resumo|encargos|outras informa)", ln, re.I):
+            current = None
+            continue
+        m = _STMT_LINE.match(ln)
+        if m and "saldo" in f"{m.group(2) or ''} {m.group(3)}".lower():
+            current = None
+            continue
+        if m:
+            d = m.group(1)
+            if len(d) == 5 and start_year:
+                year = start_year if int(d[3:5]) >= start_month or start_year == end_year else end_year
+                d = f"{d}/{year}"
+            current = [d, m.group(2) or "", m.group(3).strip(), "", m.group(4).replace(" ", "")]
+            rows.append(current)
+        elif current is not None and ln and not re.match(r"^(saldo|\d{2}/\d{2}/\d{4},|sicoob|p[aá]gina|ouvidoria|sac)", ln, re.I):
+            current[3] = (current[3] + "\n" + ln).strip()
+    if len(rows) < 2:
+        raise ParseError("O PDF não contém dados tabulares extraíveis (pode ser uma imagem digitalizada).")
+    return rows
+
+
 def detect_format(filename: str, data: bytes) -> str:
     """Identifica o formato pelo conteúdo (assinatura), usando a extensão só como dica."""
     from .ofx import looks_like_ofx

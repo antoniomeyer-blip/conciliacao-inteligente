@@ -12,6 +12,39 @@ from .settings import company_settings
 
 router = APIRouter(prefix="/api/files", tags=["arquivos"])
 
+# Áreas de importação da tela "Nova conciliação" -> origem usada pelo parser/motor
+SLOTS = {
+    "erp_receitas": ("erp", "Receitas (sistema financeiro)"),
+    "erp_despesas": ("erp", "Despesas (sistema financeiro)"),
+    "bank": ("bank", "Extrato bancário"),
+    "acquirer": ("acquirer", "Maquininha / adquirente"),
+    "machine": ("machine", "Vendas da máquina de cartão"),
+    "erp": ("erp", "Sistema financeiro/ERP"),  # compatibilidade: receitas e despesas no mesmo arquivo
+}
+
+
+def _slot_checks(slot: str, parsed: dict) -> list[str]:
+    from decimal import Decimal
+    recs = parsed.get("records") or []
+    warns = []
+    if slot in ("erp_receitas", "erp_despesas") and recs:
+        neg = sum(1 for r in recs if Decimal(r["amount"]) < 0)
+        pos = len(recs) - neg
+        if slot == "erp_receitas" and neg:
+            warns.append(f"{neg} lançamento(s) de DESPESA encontrados no arquivo de receitas. "
+                         + ("Parece ser o arquivo de despesas: verifique a área." if neg > pos else "Eles serão conciliados normalmente."))
+        if slot == "erp_despesas" and pos:
+            warns.append(f"{pos} lançamento(s) de RECEITA encontrados no arquivo de despesas. "
+                         + ("Parece ser o arquivo de receitas: verifique a área." if pos > neg else "Eles serão conciliados normalmente."))
+        kinds = {}
+        for r in recs:
+            kinds[r.get("kind") or "outros"] = kinds.get(r.get("kind") or "outros", 0) + 1
+        parsed["meta"]["composicao"] = kinds
+        pend = sum(1 for r in recs if (r.get("extra") or {}).get("pago") is False)
+        if pend:
+            parsed["meta"]["a_receber_ou_pagar"] = pend
+    return warns
+
 
 def _summary(sf: StagedFile | None, parsed: dict, template: ImportTemplate | None) -> dict:
     recs = parsed["records"]
@@ -31,11 +64,15 @@ def _summary(sf: StagedFile | None, parsed: dict, template: ImportTemplate | Non
 
 @router.post("/parse")
 async def parse(source: str = Form(...), file: UploadFile = File(...), mapping: str | None = Form(None),
+                canal: str | None = Form(None),
                 header_row: int | None = Form(None), save_template: bool = Form(False),
                 template_name: str | None = Form(None), replace_staged_id: int | None = Form(None),
                 user: User = Depends(current_user), db: Session = Depends(get_db)):
-    if source not in SOURCES:
-        raise HTTPException(422, "Origem inválida.")
+    if source not in SLOTS:
+        raise HTTPException(422, "Área de importação inválida.")
+    slot, source = source, SLOTS[source][0]
+    if canal not in (None, "", "maquininha", "link"):
+        raise HTTPException(422, "Canal inválido.")
     data = await file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise HTTPException(413, "Arquivo maior que o limite de 10 MB.")
@@ -49,17 +86,20 @@ async def parse(source: str = Form(...), file: UploadFile = File(...), mapping: 
             raise HTTPException(422, "Mapeamento de colunas inválido.")
     template = None
     try:
-        parsed = parse_file(name, data, source, settings, mp, header_row)
+        parsed = parse_file(name, data, source, settings, mp, header_row, canal or None)
         if mp is None and parsed.get("signature"):
             template = db.scalar(select(ImportTemplate).where(
-                ImportTemplate.company_id == user.company_id, ImportTemplate.source == source,
+                ImportTemplate.company_id == user.company_id, ImportTemplate.source == parsed["source"],
                 ImportTemplate.signature == parsed["signature"]))
             if template:
-                parsed = parse_file(name, data, source, settings, template.mapping, template.header_row)
+                parsed = parse_file(name, data, parsed["source"], settings, template.mapping, template.header_row,
+                                    canal or None)
     except ParseError as exc:
-        audit(db, user, "arquivo_rejeitado", "file", "", source=source, arquivo=name, motivo=str(exc))
+        audit(db, user, "arquivo_rejeitado", "file", "", source=slot, arquivo=name, motivo=str(exc))
         db.commit()
         raise HTTPException(422, str(exc))
+    parsed["warnings"] = parsed.get("warnings", []) + _slot_checks(slot, parsed)
+    source = parsed["source"]
     if save_template and mp and parsed.get("signature") and not parsed["needs_mapping"]:
         existing = db.scalar(select(ImportTemplate).where(
             ImportTemplate.company_id == user.company_id, ImportTemplate.source == source,
@@ -80,15 +120,19 @@ async def parse(source: str = Form(...), file: UploadFile = File(...), mapping: 
             old = db.get(StagedFile, replace_staged_id)
             if old and old.company_id == user.company_id:
                 db.delete(old)
-        sf = StagedFile(company_id=user.company_id, user_id=user.id, source=source, filename=name, size=len(data),
-                        sha256=parsed["sha256"], format=parsed["format"], meta=parsed["meta"],
+        meta = {**parsed["meta"], "slot": slot, "origem": source}
+        sf = StagedFile(company_id=user.company_id, user_id=user.id, source=slot, filename=name, size=len(data),
+                        sha256=parsed["sha256"], format=parsed["format"], meta=meta,
                         records=parsed["records"])
         db.add(sf)
         db.flush()
-        audit(db, user, "arquivo_validado", "staged_file", sf.id, source=source, arquivo=name,
+        audit(db, user, "arquivo_validado", "staged_file", sf.id, source=slot, arquivo=name,
               registros=len(parsed["records"]), sha256=parsed["sha256"])
     db.commit()
-    return _summary(sf, parsed, template)
+    out = _summary(sf, parsed, template)
+    out.update(slot=slot, slot_label=SLOTS[slot][1], detected_source=source,
+               detected_label=SOURCES.get(source, source))
+    return out
 
 
 @router.get("/staged/{sid}")

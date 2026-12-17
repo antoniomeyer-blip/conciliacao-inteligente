@@ -199,4 +199,49 @@ for i, (d, v, memo, name, chk) in enumerate(bank, start=1):
 lines += ["</BANKTRANLIST>", "<LEDGERBAL>", "<BALAMT>10000.00</BALAMT>", f"<DTASOF>{END:%Y%m%d}</DTASOF>",
           "</LEDGERBAL>", "</STMTRS>", "</STMTTRNRS>", "</BANKMSGSRSV1>", "</OFX>"]
 (OUT / "2_extrato_bancario_DEMO.ofx").write_bytes("\r\n".join(lines).encode("cp1252"))
+# ---------------------------------------------------------------- receitas e despesas em arquivos separados
+HEADER = ["Data", "Conta", "Categoria", "Descrição", "Fornecedor", "Parcela", "Competência", "Receita", "Despesa",
+          "Vencimento", "Pagamento", "Valor pago", "Forma pagamento", "Documento", "Natureza", "Observação"]
+CONTA = {("Mastercard", "credito"): "DemoPag Master Card Crédito", ("Mastercard", "debito"): "DemoPag Master Card Débito",
+         ("Visa", "credito"): "DemoPag Visa Crédito", ("Visa", "debito"): "DemoPag Visa Débito",
+         ("Elo", "credito"): "DemoPag Elo Crédito", ("Elo", "debito"): "DemoPag Elo Débito"}
+rows_r, rows_d = [], []
+for d, pd, v, who, forma, dc, desc, nat in erp:
+    row = [d.strftime("%d/%m/%Y"), "Banco Demonstração", "Fornecedores" if v < 0 else "Vendas",
+           desc + " (DEMONSTRAÇÃO)", who, "", d.strftime("%d/%m/%Y"), br(v, False) if v > 0 else "",
+           br(v, False) if v < 0 else "", pd.strftime("%d/%m/%Y"), pd.strftime("%d/%m/%Y") if pd <= END else "",
+           br(abs(v), False) if pd <= END else "", forma, dc, nat, "DADOS FICTÍCIOS"]
+    (rows_r if v > 0 else rows_d).append(row)
+# recebimentos de cartão lançados no sistema pelo valor líquido de cada parcela (como o ERP faz na baixa)
+for r in acq_rows:
+    s_ = r["s"]
+    if r["cancel"] or r["settle"] > END + timedelta(days=40):
+        continue
+    conta = CONTA[(s_["brand"], s_["mod"])]
+    paid = r["settle"] <= END
+    rows_r.append([r["settle"].strftime("%d/%m/%Y"), conta, "Vendas", f"Baixa venda {s_['nsu'][-4:]} (DEMONSTRAÇÃO)", "",
+                   f"{r['k']} de {s_['n']}", s_["date"].strftime("%d/%m/%Y"), br(r["net"], False), "",
+                   r["settle"].strftime("%d/%m/%Y"), r["settle"].strftime("%d/%m/%Y") if paid else "",
+                   br(r["net"], False) if paid else "", conta, s_["nsu"][-6:], "Receita", "DADOS FICTÍCIOS"])
+rows_r.append(["08/10/2026", "Caixa - Loja", "Vendas", "Baixa venda em dinheiro (DEMONSTRAÇÃO)", "", "", "08/10/2026",
+               "75,00", "", "08/10/2026", "08/10/2026", "75,00", "Dinheiro", "", "Receita", "DADOS FICTÍCIOS"])
+rows_d.append(["06/10/2026", "Cartão Empresa", "Material", "Material de limpeza (DEMONSTRAÇÃO)", "LOJA DEMO", "",
+               "06/10/2026", "", "-89,90", "06/10/2026", "06/10/2026", "89,90", "Cartão de crédito", "", "Despesa",
+               "DADOS FICTÍCIOS"])
+for fname, rows in (("1_receitas_DEMO.csv", rows_r), ("2_despesas_DEMO.csv", rows_d)):
+    with open(OUT / fname, "w", encoding="cp1252", newline="") as f:
+        w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_ALL)
+        w.writerow(HEADER)
+        w.writerows(sorted(rows, key=lambda x: (x[0][6:], x[0][3:5], x[0][:2])))
+
+# ---------------------------------------------------------------- pagamentos realizados (uma ordem por crédito)
+with open(OUT / "4_pagamentos_realizados_maquininha_DEMO.csv", "w", encoding="cp1252", newline="") as f:
+    f.write("Adquirente:;DemoPag (FICTÍCIO);\nNúmero Merchant:;000000000001;\n"
+            f"Data Início:;{START:%d/%m/%Y};\nData Final:;{END:%d/%m/%Y};\n\n")
+    f.write("Número Ordem Pagamento;Data Efetiva Pagamento;Valor Pagamento Líquido;Número Banco;Número Agência;"
+            "Número Conta Corrente;Descrição Status Pagamento;Modo de Captura\n")
+    order = 900000
+    for (d, b, m), v in sorted(groups.items()):
+        order += 1
+        f.write(f"{order};{d:%d/%m/%Y};{br(v, False)};999;0001;000000;Pagamento Realizado;NENHUM\n")
 print(f"Arquivos de demonstração gerados em {OUT}")

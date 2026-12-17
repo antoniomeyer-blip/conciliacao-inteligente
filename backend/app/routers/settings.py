@@ -32,6 +32,12 @@ def _validate(s: dict):
                 raise ValueError
             if t.get("modalidade") not in ("debito", "credito", "voucher", "pix", "prepago"):
                 raise ValueError
+            if (t.get("canal") or "*") not in ("*", "maquininha", "link"):
+                raise ValueError
+        for k, hi in (("tolerancia_arredondamento_item_centavos", 10), ("tolerancia_taxa_percentual", 5),
+                      ("divergencia_cartao_max_percentual", 100)):
+            if not 0 <= float(s.get(k, 0)) <= hi:
+                raise ValueError
     except (ValueError, KeyError, TypeError):
         raise HTTPException(422, "Revise percentuais e taxas: valores fora do intervalo permitido.")
 

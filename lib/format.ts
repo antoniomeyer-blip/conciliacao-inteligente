@@ -40,13 +40,21 @@ export const STATUS: Record<string, { label: string; tone: string; color: string
   duplicidade: { label: "Duplicidade", tone: "bg-red-50 text-red-800 ring-red-600/20", color: "#B42318" },
   estorno_cancelamento: { label: "Estorno/cancelamento", tone: "bg-violet-50 text-violet-800 ring-violet-600/20", color: "#6D5BD0" },
   analise_manual: { label: "Necessita análise manual", tone: "bg-yellow-50 text-yellow-900 ring-yellow-600/30", color: "#B59B00" },
+  sem_movimento_bancario: { label: "Sem movimentação bancária", tone: "bg-stone-100 text-stone-700 ring-stone-500/20", color: "#A8A29E" },
 };
 
 export const SOURCES: Record<string, { label: string; long: string }> = {
   erp: { label: "ERP", long: "Sistema financeiro/ERP" },
   bank: { label: "Banco", long: "Extrato bancário" },
   machine: { label: "Máquina", long: "Máquina de cartão" },
-  acquirer: { label: "Adquirente", long: "Adquirente/liquidação" },
+  acquirer: { label: "Adquirente", long: "Adquirente – vendas recebidas" },
+  payments: { label: "Pagtos. adquirente", long: "Adquirente – pagamentos realizados" },
+};
+
+// Áreas de importação (arquivos enviados) — usadas no histórico e nos relatórios
+export const SLOTS: Record<string, string> = {
+  erp_receitas: "Receitas", erp_despesas: "Despesas", bank: "Extrato", acquirer: "Adquirente",
+  machine: "Máquina", erp: "ERP",
 };
 
 export const LEVELS: Record<number, string> = {

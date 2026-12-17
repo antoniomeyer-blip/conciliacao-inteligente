@@ -51,6 +51,9 @@ export default function Configuracoes() {
                 <Field label="Divergência de valor sugerida até (%)" hint="Acima disso, não sugere vínculo."><input type="number" min={0} max={50} step={0.5} className={inputCls} value={s.divergencia_valor_max_percentual} onChange={(e) => set("divergencia_valor_max_percentual", Number(e.target.value))} /></Field>
                 <Field label="Tolerância de taxa (centavos)" hint="Diferença aceita entre taxa cobrada e esperada."><input type="number" min={0} className={inputCls} value={s.tolerancia_taxa_centavos} onChange={(e) => set("tolerancia_taxa_centavos", Number(e.target.value))} /></Field>
                 <Field label="Máx. de itens por agrupamento" hint="Limite para busca de combinações (nível 4)."><input type="number" min={2} max={60} className={inputCls} value={s.max_itens_agrupamento} onChange={(e) => set("max_itens_agrupamento", Number(e.target.value))} /></Field>
+                <Field label="Arredondamento por item (centavos)" hint="Diferença aceita por recebimento de cartão somado num crédito (o sistema arredonda o líquido de cada venda)."><input type="number" min={0} max={10} className={inputCls} value={s.tolerancia_arredondamento_item_centavos} onChange={(e) => set("tolerancia_arredondamento_item_centavos", Number(e.target.value))} /></Field>
+                <Field label="Tolerância da taxa (p.p.)" hint="Diferença aceita entre a taxa implícita (bruto × crédito) e a esperada, no nível 5."><input type="number" min={0} max={5} step={0.01} className={inputCls} value={s.tolerancia_taxa_percentual} onChange={(e) => set("tolerancia_taxa_percentual", Number(e.target.value))} /></Field>
+                <Field label="Divergência de cartão sugerida até (%)" hint="Total do dia no sistema × único crédito da mesma bandeira/modalidade."><input type="number" min={0} max={100} step={1} className={inputCls} value={s.divergencia_cartao_max_percentual} onChange={(e) => set("divergencia_cartao_max_percentual", Number(e.target.value))} /></Field>
               </div>
             </Card>
             <Card title="Regras de correspondência">
@@ -64,14 +67,15 @@ export default function Configuracoes() {
           </div>
         )}
         {tab === "taxas" && (
-          <Card title="Taxas esperadas por operadora, bandeira e modalidade" action={isAdmin && <Button size="sm" variant="secondary" onClick={() => set("taxas", [...s.taxas, { operadora: "", bandeira: "*", modalidade: "credito", parcelas_min: 1, parcelas_max: 1, taxa: 0 }])}><Plus className="h-4 w-4" /> Adicionar</Button>}>
-            <p className="mb-3 text-xs text-ink-500">Usadas para apontar “Taxa divergente” e para o nível 5 (valor líquido). Bandeira “*” vale para todas; a regra mais específica prevalece. Valores iniciais foram observados no relatório SIPAG de exemplo: confirme com seu contrato.</p>
-            <Table head={["Operadora", "Bandeira", "Modalidade", "Parcelas de", "até", "Taxa (%)", ""]}>
+          <Card title="Taxas esperadas por operadora, bandeira e modalidade" action={isAdmin && <Button size="sm" variant="secondary" onClick={() => set("taxas", [...s.taxas, { operadora: "", canal: "*", bandeira: "*", modalidade: "credito", parcelas_min: 1, parcelas_max: 1, taxa: 0 }])}><Plus className="h-4 w-4" /> Adicionar</Button>}>
+            <p className="mb-3 text-xs text-ink-500">Usadas para apontar “Taxa divergente” e para o nível 5 (valor líquido). Bandeira “*” vale para todas; a regra mais específica prevalece. Para o link de pagamento, o sistema lança o valor bruto e o banco credita o líquido: a taxa do canal “Link” é usada para conciliar. Valores iniciais foram observados nos relatórios SIPAG enviados: confirme com seu contrato.</p>
+            <Table head={["Operadora", "Canal", "Bandeira", "Modalidade", "Parcelas de", "até", "Taxa (%)", ""]}>
               {s.taxas.map((t: any, i: number) => {
                 const up = (k: string, v: any) => set("taxas", s.taxas.map((x: any, j: number) => (j === i ? { ...x, [k]: v } : x)));
                 return (
                   <tr key={i}>
                     <td className="p-1"><input className={inputCls} value={t.operadora} onChange={(e) => up("operadora", e.target.value)} /></td>
+                    <td className="p-1"><select className={inputCls} value={t.canal || "*"} onChange={(e) => up("canal", e.target.value)}><option value="*">Todos</option><option value="maquininha">Maquininha</option><option value="link">Link de pagamento</option></select></td>
                     <td className="p-1"><select className={inputCls} value={t.bandeira} onChange={(e) => up("bandeira", e.target.value)}><option value="*">Todas (*)</option>{s.bandeiras.map((b: any) => <option key={b.chave} value={b.chave}>{b.nome}</option>)}</select></td>
                     <td className="p-1"><select className={inputCls} value={t.modalidade} onChange={(e) => up("modalidade", e.target.value)}>{["debito", "credito", "voucher", "pix", "prepago"].map((m) => <option key={m} value={m}>{m}</option>)}</select></td>
                     <td className="p-1"><input type="number" min={1} className={inputCls} value={t.parcelas_min} onChange={(e) => up("parcelas_min", Number(e.target.value))} /></td>
