@@ -19,12 +19,21 @@ const SLOTS: SlotDef[] = [
     examples: "Ex.: “despesas 112026.csv” ou o PDF de lançamentos financeiros" },
   { key: "bank", title: "Extrato bancário", hint: "Extrato da conta corrente do mesmo período.", required: true,
     examples: "OFX (recomendado), XLSX ou PDF do Internet Banking" },
-  { key: "acquirer", title: "Maquininha / adquirente", multi: true,
-    hint: "Relatórios da SIPAG (ou outra adquirente). Pode enviar mais de um: maquininha e link de pagamento.",
-    examples: "“Pagamentos realizados” (maquininha e link) e/ou “Vendas recebidas detalhadas”" },
+  { key: "acquirer_maquininha", title: "Maquininha (pagamentos realizados)",
+    hint: "Relatório de Pagamentos Realizados da maquininha (POS) na SIPAG ou outra adquirente.",
+    examples: "Ex.: “Relatório_Pagamentos_Realizados_sipag-maquininha.csv”" },
+  { key: "acquirer_link", title: "Link de pagamento (pagamentos realizados)",
+    hint: "Relatório de Pagamentos Realizados do link de pagamento (vendas online).",
+    examples: "Ex.: “Relatório_Pagamentos_Realizados_sipag-linkpagamento.csv”" },
 ];
-const OPTIONAL: SlotDef = { key: "machine", title: "Vendas da máquina (opcional)", optional: true,
-  hint: "Relatório de todas as vendas passadas na maquininha, inclusive as ainda não pagas.", examples: "CSV/XLSX com NSU, autorização, bandeira e valor" };
+const OPTIONALS: SlotDef[] = [
+  { key: "acquirer", title: "Vendas recebidas detalhadas (opcional)", optional: true, multi: true,
+    hint: "Detalhe venda a venda (bruto, taxa, líquido, parcelas). Permite conferir a taxa de cada venda.",
+    examples: "Ex.: “relatorio_vendas_recebidas_detalhadas.csv”" },
+  { key: "machine", title: "Vendas da máquina (opcional)", optional: true,
+    hint: "Relatório de todas as vendas passadas na maquininha, inclusive as ainda não pagas.", examples: "CSV/XLSX com NSU, autorização, bandeira e valor" },
+];
+
 const ACCEPT = ".xlsx,.xls,.xlsm,.csv,.ofx,.qfx,.txt,.pdf";
 const STAGES = ["Lendo receitas, despesas, extrato e adquirente", "Verificando duplicidades", "Ordens de pagamento × extrato",
   "Recebimentos de cartão × créditos da adquirente", "Receitas e despesas × extrato (níveis 1 a 3)",
@@ -110,7 +119,7 @@ export default function NovaConciliacao() {
 
   return (
     <>
-      <PageHeader title="Nova conciliação" subtitle="Envie receitas e despesas do sistema, o extrato e os relatórios da maquininha. Confira a leitura e clique em Processar." />
+      <PageHeader title="Nova conciliação" subtitle="Envie receitas e despesas do sistema, o extrato e os relatórios de pagamentos da maquininha e do link. Confira a leitura e clique em Processar." />
       <Steps current={step} />
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {SLOTS.map((s, i) => (
@@ -122,13 +131,16 @@ export default function NovaConciliacao() {
       </div>
       <div className="mt-4">
         <button className="flex items-center gap-1 text-sm text-ink-500 hover:text-ink-900" onClick={() => setShowOptional(!showOptional)}>
-          <ChevronDown className={cx("h-4 w-4 transition", showOptional && "rotate-180")} /> Arquivo opcional: vendas da máquina de cartão
+          <ChevronDown className={cx("h-4 w-4 transition", showOptional && "rotate-180")} /> Arquivos opcionais: vendas recebidas detalhadas e vendas da máquina
         </button>
         {showOptional && (
-          <div className="mt-3 max-w-2xl">
-            <SlotCard index={5} def={OPTIONAL} entries={slots.machine || []} onFiles={(f) => addFiles(OPTIONAL, f)}
-              onRemove={(e) => remove("machine", e)} onMap={(e) => setMapFor({ slot: "machine", key: e.key })} onPreview={(e) => setPreviewFor(e.result)}
-              onReplace={(e, f) => { patch("machine", e.key, { file: f }); upload("machine", { ...e, file: f }); }} onCanal={() => {}} />
+          <div className="mt-3 grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {OPTIONALS.map((d, i) => (
+              <SlotCard key={d.key} index={SLOTS.length + i + 1} def={d} entries={slots[d.key] || []} onFiles={(f) => addFiles(d, f)}
+                onRemove={(e) => remove(d.key, e)} onMap={(e) => setMapFor({ slot: d.key, key: e.key })} onPreview={(e) => setPreviewFor(e.result)}
+                onReplace={(e, f) => { patch(d.key, e.key, { file: f }); upload(d.key, { ...e, file: f }); }}
+                onCanal={(e, canal) => { patch(d.key, e.key, { canal }); upload(d.key, { ...e, canal }); }} />
+            ))}
           </div>
         )}
       </div>
@@ -136,7 +148,7 @@ export default function NovaConciliacao() {
       <div className="mt-6 flex flex-col items-start gap-3 rounded-xl border border-slate-200 bg-white p-5 shadow-card sm:flex-row sm:items-center sm:justify-between">
         <div className="text-sm text-ink-700">
           {canProcess ? <><b>{ok.length} arquivo(s)</b> validado(s). Pronto para processar.</> :
-            <>Envie o <b>extrato bancário</b> e pelo menos mais um arquivo (receitas, despesas ou adquirente).</>}
+            <>Envie o <b>extrato bancário</b> e pelo menos mais um arquivo (receitas, despesas, maquininha ou link).</>}
           {ignored.length > 0 && <div className="mt-1 text-xs text-amber-700">{ignored.length} arquivo(s) com erro ou aguardando mapeamento não serão usados.</div>}
           <div className="mt-1 text-xs text-ink-500">Não tem arquivos agora? <Link className="text-brand-600 underline" href="/relatorios#demo">Baixe os arquivos de demonstração</Link>.</div>
         </div>
@@ -165,7 +177,7 @@ export default function NovaConciliacao() {
       </Modal>
 
       {mapFor && mapEntry?.result && (
-        <MappingModal result={mapEntry.result} title={[...SLOTS, OPTIONAL].find((s) => s.key === mapFor.slot)?.title || ""} onClose={() => setMapFor(null)}
+        <MappingModal result={mapEntry.result} title={[...SLOTS, ...OPTIONALS].find((s) => s.key === mapFor.slot)?.title || ""} onClose={() => setMapFor(null)}
           onApply={(mapping, header_row, save, name) => { const e = mapEntry; setMapFor(null); upload(mapFor.slot, e, { mapping, header_row, save, name }); }} />
       )}
       {previewFor && <PreviewModal result={previewFor} onClose={() => setPreviewFor(null)} />}
@@ -240,7 +252,7 @@ function EntryRow({ entry, multi, slot, onRemove, onMap, onPreview, onReplace, o
       <div className="flex items-center justify-between gap-2 text-sm">
         <div className="min-w-0">
           <div className="truncate font-medium text-ink-900" title={entry.file.name}>{entry.file.name}</div>
-          <div className="text-xs text-ink-500">{bytes(entry.file.size)}{r?.format && ` · ${r.format.toUpperCase()}`}{r?.detected_label && slot === "acquirer" && ` · ${r.detected_label}`}</div>
+          <div className="text-xs text-ink-500">{bytes(entry.file.size)}{r?.format && ` · ${r.format.toUpperCase()}`}{r?.detected_label && slot.startsWith("acquirer") && ` · ${r.detected_label}`}</div>
         </div>
         <div className="flex shrink-0 gap-1">
           <Button size="sm" variant="ghost" onClick={() => repl.current?.click()} title="Substituir"><RefreshCw className="h-4 w-4" /></Button>
@@ -267,6 +279,9 @@ function EntryRow({ entry, multi, slot, onRemove, onMap, onPreview, onReplace, o
           </div>
           {comp && Object.keys(comp).length > 1 && (
             <div className="text-ink-500">Composição: {Object.entries(comp).map(([k, v]) => `${KIND_LABELS[k] || k} ${v}`).join(" · ")}</div>
+          )}
+          {(slot === "acquirer_maquininha" || slot === "acquirer_link") && r.meta?.estabelecimento && (
+            <div className="text-ink-500">Estabelecimento {r.meta.estabelecimento}</div>
           )}
           {slot === "acquirer" && (
             <div className="flex flex-wrap items-center gap-2">

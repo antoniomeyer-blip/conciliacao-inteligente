@@ -53,7 +53,8 @@ export const SOURCES: Record<string, { label: string; long: string }> = {
 
 // Áreas de importação (arquivos enviados) — usadas no histórico e nos relatórios
 export const SLOTS: Record<string, string> = {
-  erp_receitas: "Receitas", erp_despesas: "Despesas", bank: "Extrato", acquirer: "Adquirente",
+  erp_receitas: "Receitas", erp_despesas: "Despesas", bank: "Extrato", acquirer: "Vendas recebidas",
+  acquirer_maquininha: "Maquininha", acquirer_link: "Link de pagamento",
   machine: "Máquina", erp: "ERP",
 };
 

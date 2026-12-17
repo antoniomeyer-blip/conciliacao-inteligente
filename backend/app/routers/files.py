@@ -17,7 +17,9 @@ SLOTS = {
     "erp_receitas": ("erp", "Receitas (sistema financeiro)"),
     "erp_despesas": ("erp", "Despesas (sistema financeiro)"),
     "bank": ("bank", "Extrato bancário"),
-    "acquirer": ("acquirer", "Maquininha / adquirente"),
+    "acquirer_maquininha": ("acquirer", "Maquininha – pagamentos realizados"),
+    "acquirer_link": ("acquirer", "Link de pagamento – pagamentos realizados"),
+    "acquirer": ("acquirer", "Adquirente – vendas recebidas detalhadas"),
     "machine": ("machine", "Vendas da máquina de cartão"),
     "erp": ("erp", "Sistema financeiro/ERP"),  # compatibilidade: receitas e despesas no mesmo arquivo
 }
@@ -73,6 +75,9 @@ async def parse(source: str = Form(...), file: UploadFile = File(...), mapping: 
     slot, source = source, SLOTS[source][0]
     if canal not in (None, "", "maquininha", "link"):
         raise HTTPException(422, "Canal inválido.")
+    fixed_canal = {"acquirer_maquininha": "maquininha", "acquirer_link": "link"}.get(slot)
+    if fixed_canal:
+        canal = fixed_canal
     data = await file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise HTTPException(413, "Arquivo maior que o limite de 10 MB.")
@@ -99,6 +104,11 @@ async def parse(source: str = Form(...), file: UploadFile = File(...), mapping: 
         db.commit()
         raise HTTPException(422, str(exc))
     parsed["warnings"] = parsed.get("warnings", []) + _slot_checks(slot, parsed)
+    lname = name.lower()
+    if slot == "acquirer_maquininha" and "link" in lname:
+        parsed["warnings"].append("O nome do arquivo indica link de pagamento: confira se ele não deveria ir na área “Link de pagamento”.")
+    if slot == "acquirer_link" and ("maquin" in lname or "pos" in lname.replace("posi", "")):
+        parsed["warnings"].append("O nome do arquivo indica maquininha: confira se ele não deveria ir na área “Maquininha”.")
     source = parsed["source"]
     if save_template and mp and parsed.get("signature") and not parsed["needs_mapping"]:
         existing = db.scalar(select(ImportTemplate).where(

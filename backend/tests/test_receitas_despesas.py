@@ -129,8 +129,8 @@ def test_api_importacao_separada(settings):
     h = {"Authorization": f"Bearer {tok}"}
     ids = {}
     for slot, name, content in (("erp_receitas", "receitas.csv", RECEITAS), ("erp_despesas", "despesas.csv", DESPESAS),
-                                ("bank", "extrato.csv", EXTRATO), ("acquirer", "pagamentos_maquininha.csv", PAGAMENTOS),
-                                ("acquirer", "pagamentos_linkpagamento.csv", PAGAMENTOS_LINK)):
+                                ("bank", "extrato.csv", EXTRATO), ("acquirer_maquininha", "pagamentos_m.csv", PAGAMENTOS),
+                                ("acquirer_link", "pagamentos_l.csv", PAGAMENTOS_LINK)):
         r = c.post("/api/files/parse", headers=h, data={"source": slot}, files={"file": (name, content.encode("cp1252"))})
         assert r.status_code == 200, r.text
         body = r.json()
@@ -145,8 +145,13 @@ def test_api_importacao_separada(settings):
     assert r.status_code == 200, r.text
     rec = r.json()
     assert rec["totals"]["percentual_conciliacao"] == 100.0
-    assert {f["source"] for f in rec["files"]} == {"erp_receitas", "erp_despesas", "bank", "acquirer"}
-    assert len([f for f in rec["files"] if f["source"] == "acquirer"]) == 2
+    assert {f["source"] for f in rec["files"]} == {"erp_receitas", "erp_despesas", "bank", "acquirer_maquininha",
+                                                    "acquirer_link"}
+    # o canal vem da área escolhida, mesmo sem "link" no nome do arquivo
+    assert {f["meta"]["canal"] for f in rec["files"] if f["source"].startswith("acquirer")} == {"maquininha", "link"}
+    w = c.post("/api/files/parse", headers=h, data={"source": "acquirer_maquininha"},
+               files={"file": ("sipag-linkpagamento.csv", PAGAMENTOS_LINK.encode("cp1252"))}).json()["warnings"]
+    assert any("Link de pagamento" in x for x in w)
     # mesmo arquivo duas vezes
     a = c.post("/api/files/parse", headers=h, data={"source": "acquirer"},
                files={"file": ("p.csv", PAGAMENTOS.encode("cp1252"))}).json()["staged_id"]
