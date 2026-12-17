@@ -24,6 +24,10 @@ class ProcessIn(BaseModel):
     force: bool = False
 
 
+class ReplaceIn(BaseModel):
+    files: dict[str, int | list[int]]
+
+
 class DecisionIn(BaseModel):
     decision: str  # aprovar | rejeitar
     note: str = ""
@@ -105,6 +109,47 @@ def _run_and_store(db: Session, user: User, records: dict, files_info: list, gro
     return rec
 
 
+def _tag(recs: list[dict], slot: str, sha: str) -> list[dict]:
+    """Marca cada registro com a área de importação de origem (permite trocar um arquivo depois)."""
+    out = []
+    for r in recs:
+        r = dict(r)
+        r["extra"] = {**(r.get("extra") or {}), "slot": slot, "arquivo_sha": sha}
+        out.append(r)
+    return out
+
+
+def _file_slot(f: dict) -> str:
+    """Área efetiva de um arquivo (versões antigas usavam uma única área 'acquirer' para maquininha e link)."""
+    meta = f.get("meta") or {}
+    if f["source"] == "acquirer" and meta.get("tipo") == "pagamentos_realizados":
+        return "acquirer_link" if meta.get("canal") == "link" else "acquirer_maquininha"
+    return f["source"]
+
+
+def _record_slot(data: dict, engine_source: str, slots: set[str]) -> str:
+    extra = data.get("extra") or {}
+    if extra.get("slot"):
+        f = {"source": extra["slot"], "meta": {"tipo": "pagamentos_realizados" if engine_source == "payments" else "",
+                                               "canal": extra.get("canal")}}
+        return _file_slot(f)
+    if engine_source == "erp":
+        if "erp" in slots:
+            return "erp"
+        return "erp_receitas" if Decimal(str(data.get("amount") or 0)) > 0 else "erp_despesas"
+    if engine_source == "payments":
+        return "acquirer_link" if extra.get("canal") == "link" else "acquirer_maquininha"
+    return engine_source
+
+
+def _period_from(files: list[dict], fallback):
+    metas = [f.get("meta", {}) for f in files if f.get("origem", f["source"]) == "bank" and f.get("meta", {}).get("periodo_inicio")]
+    if metas:
+        return (date.fromisoformat(min(m["periodo_inicio"] for m in metas)),
+                date.fromisoformat(max(m["periodo_fim"] for m in metas)))
+    return fallback
+
+
 @router.post("/reconciliations")
 def process(body: ProcessIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     ids: list[tuple[str, int]] = []
@@ -137,7 +182,7 @@ def process(body: ProcessIn, user: User = Depends(current_user), db: Session = D
     starts, ends = [], []
     for sf in staged:
         origem = (sf.meta or {}).get("origem", sf.source)
-        records.setdefault(origem, []).extend(sf.records)
+        records.setdefault(origem, []).extend(_tag(sf.records, sf.source, sf.sha256))
         if origem == "bank" and (sf.meta or {}).get("periodo_inicio"):
             starts.append(sf.meta["periodo_inicio"])
             ends.append(sf.meta["periodo_fim"])
@@ -171,6 +216,51 @@ def reprocess(rid: int, user: User = Depends(current_user), db: Session = Depend
                   date.fromisoformat(max(m["periodo_fim"] for m in bank_metas)))
     rec = _run_and_store(db, user, records, old.files, old.group_key, period, old)
     audit(db, user, "reprocessar_conciliacao", "reconciliation", rec.id, origem=old.code, versao=rec.version)
+    db.commit()
+    return rec_dict(rec)
+
+
+@router.post("/reconciliations/{rid}/replace")
+def replace_files(rid: int, body: ReplaceIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Troca (ou acrescenta) arquivos de uma conciliação existente e gera uma nova versão.
+    Os arquivos das demais áreas são reaproveitados a partir dos registros já importados."""
+    old = _own(db, rid, user)
+    new_files: dict[str, list[StagedFile]] = {}
+    for slot, v in body.files.items():
+        for sid in (v if isinstance(v, list) else [v]):
+            sf = db.get(StagedFile, sid) if sid else None
+            if not sf or sf.company_id != user.company_id or sf.source != slot:
+                raise HTTPException(404, "Um dos arquivos novos não foi encontrado. Envie novamente.")
+            new_files.setdefault(slot, []).append(sf)
+    if not new_files:
+        raise HTTPException(422, "Selecione pelo menos um arquivo para trocar ou acrescentar.")
+    replaced = set(new_files)
+    old_slots = {_file_slot(f) for f in old.files}
+    txs = db.scalars(select(Transaction).where(Transaction.reconciliation_id == old.id)).all()
+    records: dict[str, list] = {}
+    kept = 0
+    for t in sorted(txs, key=lambda x: (x.source, int(x.uid.split(":")[1]))):
+        if _record_slot(t.data or {}, t.source, old_slots) in replaced:
+            continue
+        records.setdefault(t.source, []).append(t.data)
+        kept += 1
+    files_info = [{**f, "source": _file_slot(f)} for f in old.files if _file_slot(f) not in replaced]
+    for slot, sfs in new_files.items():
+        for sf in sfs:
+            origem = (sf.meta or {}).get("origem", sf.source)
+            records.setdefault(origem, []).extend(_tag(sf.records, sf.source, sf.sha256))
+            files_info.append({"source": sf.source, "origem": origem, "filename": sf.filename, "sha256": sf.sha256,
+                               "size": sf.size, "format": sf.format, "registros": len(sf.records), "meta": sf.meta})
+    if not records.get("bank"):
+        raise HTTPException(422, "A conciliação precisa de um extrato bancário.")
+    old_period = (date.fromisoformat(old.period_start), date.fromisoformat(old.period_end)) \
+        if old.period_start and old.period_end else None
+    rec = _run_and_store(db, user, records, files_info, old.group_key, _period_from(files_info, old_period), old)
+    for sfs in new_files.values():
+        for sf in sfs:
+            db.delete(sf)
+    audit(db, user, "trocar_arquivos", "reconciliation", rec.id, origem=old.code, versao=rec.version,
+          areas=sorted(replaced), arquivos=[sf.filename for sfs in new_files.values() for sf in sfs])
     db.commit()
     return rec_dict(rec)
 

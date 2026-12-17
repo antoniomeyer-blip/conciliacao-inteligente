@@ -61,7 +61,7 @@ export default function Historico() {
                     <td className="px-4 py-3 text-right tabular-nums">{r.totals.total_divergencias}</td>
                     <td className="px-4 py-3 text-ink-700">{r.user}</td>
                     <td className="whitespace-nowrap px-4 py-3 text-right">
-                      <Link href={`/historico/${r.id}`}><Button size="sm" variant="ghost" title="Abrir"><ExternalLink className="h-4 w-4" /></Button></Link>
+                      <Link href={`/historico/${r.id}`}><Button size="sm" variant="ghost" title="Abrir (e trocar arquivos)"><ExternalLink className="h-4 w-4" /></Button></Link>
                       <Button size="sm" variant="ghost" title="Reprocessar (nova versão)" loading={busy === r.id} onClick={() => reprocess(r.id)}><RefreshCw className="h-4 w-4" /></Button>
                       {isAdmin && <Button size="sm" variant="ghost" title="Excluir" onClick={() => remove(r.id, r.code)}><Trash2 className="h-4 w-4 text-rose-600" /></Button>}
                     </td>

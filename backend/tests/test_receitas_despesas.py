@@ -152,6 +152,23 @@ def test_api_importacao_separada(settings):
     w = c.post("/api/files/parse", headers=h, data={"source": "acquirer_maquininha"},
                files={"file": ("sipag-linkpagamento.csv", PAGAMENTOS_LINK.encode("cp1252"))}).json()["warnings"]
     assert any("Link de pagamento" in x for x in w)
+    # trocar o arquivo do link de uma conciliação já processada: nova versão, demais arquivos reaproveitados
+    novo_link = PAGAMENTOS_LINK.replace("216,64", "200,00")
+    sid = c.post("/api/files/parse", headers=h, data={"source": "acquirer_link"},
+                 files={"file": ("link_corrigido.csv", novo_link.encode("cp1252"))}).json()["staged_id"]
+    r2 = c.post(f"/api/reconciliations/{rec['id']}/replace", headers=h, json={"files": {"acquirer_link": [sid]}})
+    assert r2.status_code == 200, r2.text
+    v2 = r2.json()
+    assert v2["version"] == 2 and v2["parent_id"] == rec["id"]
+    names = sorted(f["filename"] for f in v2["files"])
+    assert "link_corrigido.csv" in names and "pagamentos_l.csv" not in names and len(names) == 5
+    regs = v2["totals"]["registros_por_fonte"]
+    assert regs["erp"]["registros"] == 11 and regs["bank"]["registros"] == 6 and regs["payments"]["registros"] == 3
+    # a ordem de 200,00 não existe no extrato; o crédito de 216,64 segue conciliado com a receita do link
+    assert v2["totals"]["por_status"]["nao_localizado_banco"]["registros"] == 1
+    # acrescentar um arquivo numa área que estava vazia também é permitido; área inválida é recusada
+    assert c.post(f"/api/reconciliations/{rec['id']}/replace", headers=h, json={"files": {}}).status_code == 422
+
     # mesmo arquivo duas vezes
     a = c.post("/api/files/parse", headers=h, data={"source": "acquirer"},
                files={"file": ("p.csv", PAGAMENTOS.encode("cp1252"))}).json()["staged_id"]

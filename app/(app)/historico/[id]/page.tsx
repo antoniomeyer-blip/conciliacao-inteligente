@@ -1,11 +1,12 @@
 "use client";
 
-import { ArrowDown, ArrowUp, Check, ChevronLeft, ChevronRight, RefreshCw, Search, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, ChevronLeft, ChevronRight, FileUp, RefreshCw, Search, X } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { PageHeader } from "@/components/AppShell";
 import ExportButtons from "@/components/ExportButtons";
+import ReplaceFiles from "@/components/ReplaceFiles";
 import Summary from "@/components/Summary";
 import { Alert, Badge, Button, Drawer, Field, Spinner, StatusBadge, inputCls } from "@/components/ui";
 import { api, qs } from "@/lib/api";
@@ -21,6 +22,7 @@ export default function Detalhe() {
   const [preset, setPreset] = useState<any>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [replacing, setReplacing] = useState(false);
 
   const load = useCallback(() => api(`/api/reconciliations/${id}`).then(setRec).catch((e) => setError(e.message)), [id]);
   useEffect(() => { load(); }, [load]);
@@ -48,6 +50,7 @@ export default function Detalhe() {
               {rec.versions.map((v: any) => <option key={v.id} value={v.id}>Versão {v.version} · {dateTimeBR(v.created_at)}</option>)}
             </select>
           )}
+          <Button variant="secondary" onClick={() => setReplacing(true)}><FileUp className="h-4 w-4" /> Trocar arquivos</Button>
           <Button variant="secondary" onClick={reprocess} loading={busy}><RefreshCw className="h-4 w-4" /> Reprocessar</Button>
         </>} />
       <div className="mb-5 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -77,6 +80,7 @@ export default function Detalhe() {
       )}
       {tab === "transacoes" && <TxTable key={JSON.stringify(preset) + reloadKey} rid={rec.id} preset={preset} onOpen={setOpenTx} />}
       {tab === "sugestoes" && <Suggestions rec={rec} onChanged={refresh} onOpenMatch={(code) => { setPreset({ match: code }); setTab("transacoes"); }} />}
+      {replacing && <ReplaceFiles rec={rec} open onClose={() => setReplacing(false)} />}
       {openTx && <TxDrawer rid={rec.id} tid={openTx} onClose={() => setOpenTx(null)} onOpen={setOpenTx} onChanged={refresh} />}
     </>
   );
